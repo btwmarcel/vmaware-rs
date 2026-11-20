@@ -1461,6 +1461,71 @@ public:
         #define VMAWARE_STR(x) VMAWARE_STR2(x)
 
         struct config {
+            enum class serialize_mode : u8 {
+                serialize_insn = 0,
+                lfence = 1,
+                mfence = 2
+            };
+
+            struct serialize_insn_tag {};
+            struct lfence_tag {};
+            struct mfence_tag {};
+
+            VMAWARE_SERIALIZE static VMAWARE_FORCE_INLINE void emit_barrier(serialize_insn_tag) noexcept {
+                _serialize();
+            }
+
+            static VMAWARE_FORCE_INLINE void emit_barrier(lfence_tag) noexcept {
+                _mm_lfence(); _mm_lfence(); _mm_lfence(); _mm_lfence();
+                _mm_lfence(); _mm_lfence(); _mm_lfence(); _mm_lfence();
+            }
+
+            static VMAWARE_FORCE_INLINE void emit_barrier(mfence_tag) noexcept {
+                _mm_mfence();
+                _mm_mfence();
+            }
+
+            [[nodiscard]] static inline serialize_mode detect_serialize_mode(bool& has_sse2) noexcept {
+                /* Note that should be instructions that DO NOT VMEXIT */
+                u32 eax = 0, ebx = 0, ecx = 0, edx = 0;
+
+                cpu::cpuid(eax, ebx, ecx, edx, 0x00000000, 0);
+                const u32 max_basic_leaf = eax;
+
+                has_sse2 = false;
+                if (max_basic_leaf >= 0x00000001) {
+                    cpu::cpuid(eax, ebx, ecx, edx, 0x00000001, 0);
+                    has_sse2 = (edx & (1u << 26)) != 0;
+                }
+
+                /* SERIALIZE requires Intel Alder Lake / Sapphire Rapids+ (CPUID.07H.0:EDX[14]) */
+                if (cpu::is_intel() && max_basic_leaf >= 0x00000007) {
+                    cpu::cpuid(eax, ebx, ecx, edx, 0x00000007, 0);
+                    if (edx & (1u << 14)) {
+                        return serialize_mode::serialize_insn;
+                    }
+                }
+
+                /* Intel without SERIALIZE: LFENCE is always execution-serializing in hardware */
+                if (cpu::is_intel()) {
+                    return serialize_mode::lfence;
+                }
+
+                /* AMD: LFENCE is guaranteed dispatch-serializing only if LFenceAlwaysSerializing (Fn8000_0021_EAX[2]) is set (Zen 3+) */
+                if (cpu::is_amd()) {
+                    cpu::cpuid(eax, ebx, ecx, edx, 0x80000000, 0);
+                    if (eax >= 0x80000021) {
+                        cpu::cpuid(eax, ebx, ecx, edx, 0x80000021, 0);
+                        if (eax & (1u << 2)) {
+                            return serialize_mode::lfence;
+                        }
+                    }
+                }
+
+                /* Fallback for older AMD (FX/Family 15h, Zen 1/2) & unknown vendors: MFENCE is unconditionally serializing */
+                return serialize_mode::mfence;
+            }
+
             [[nodiscard]] static VMAWARE_CONSTEXPR u32 get_seed() noexcept {
                 constexpr char s[] = __DATE__ " " __TIME__ " " __FILE__ " " VMAWARE_STR(__LINE__);
                 u32 h = 2166136261u;
@@ -2101,28 +2166,124 @@ public:
         };
 
         struct engine {
-             VMAWARE_SERIALIZE static VMAWARE_FORCE_INLINE void warmup_cpu(const bool serialize_available) noexcept {
-                /* Signal Intel Speed Shift / AMD CPPC to force maximum non-AVX Turbo/P-state frequency transition */
+            VMAWARE_SERIALIZE static VMAWARE_FORCE_INLINE void warmup_cpu(const timer::config::serialize_mode mode) noexcept {
+                /* Signal Intel Speed Shift/AMD CPPC to force maximum non-AVX Turbo/P-state frequency transition */
                 u64 val = 0x5a5a5a5a5a5a5a5aULL;
-                for (u32 i = 0; i < 2'000'000; ++i) {
+                for (u32 i = 0; i < 2000000; ++i) {
                     val = (val ^ i) * 6364136223846793005ULL + 1442695040888963407ULL;
                 }
                 const volatile u64 compiler_sink = val;
                 VMAWARE_UNUSED(compiler_sink);
 
                 /* Warm up the decoded i-cache (DSB), BTB, and microcode sequencer */
-                if (serialize_available) {
+                if (mode == timer::config::serialize_mode::serialize_insn) {
                     for (int i = 0; i < 5000; ++i) {
                         _serialize();
                         std::atomic_signal_fence(std::memory_order_seq_cst);
                     }
                 }
-                else {
+                else if (mode == timer::config::serialize_mode::lfence) {
                     for (int i = 0; i < 5000; ++i) {
                         _mm_lfence();
                         std::atomic_signal_fence(std::memory_order_seq_cst);
                     }
                 }
+                else {
+                    for (int i = 0; i < 5000; ++i) {
+                        _mm_mfence();
+                        std::atomic_signal_fence(std::memory_order_seq_cst);
+                    }
+                }
+            }
+
+             static VMAWARE_FORCE_INLINE void burn_random_cycles(const u32 ct_seed, const timer_tick_t v_post, const timer_tick_t r_post) noexcept {
+                 /*
+                  * The internal pseudo-random number generator (PRNG) variables like u64 seed and volatile u64 x can be kept as u64
+                  * because they are simple register-only PRNG arithmetic and benefit from the extra 64-bit entropy space even on 32-bit platforms
+                  */
+                 u64 seed = ct_seed;
+                 seed ^= static_cast<u64>(reinterpret_cast<std::uintptr_t>(&seed));
+                 seed ^= static_cast<u64>(reinterpret_cast<std::uintptr_t>(&v_post)) << 1;
+                 seed ^= static_cast<u64>(reinterpret_cast<std::uintptr_t>(&r_post)) << 2;
+                 seed ^= seed >> 33;
+                 seed *= 0xff51afd7ed558ccdULL;
+                 seed ^= seed >> 33;
+                 seed *= 0xc4ceb9fe1a85ec53ULL;
+                 seed ^= seed >> 33;
+
+                 /* 64u is the minimum amount of work every time, 0x1FFu controls how much the count varies */
+                 const u32 rounds = 64u + static_cast<u32>(seed & 0x7FFu);
+                 volatile u64 x = seed | 1ULL;
+
+                 for (u32 i = 0; i < rounds; ++i) {
+                     x = x * 6364136223846793005ULL + 1ULL;
+                     x ^= x >> 17;
+                 }
+
+                 std::atomic_signal_fence(std::memory_order_acq_rel);
+             }
+
+             /* 
+              * Notice passing vm_samples.data()/ref_samples.data() as raw pointers instead of std::vector& 
+              * also prevents the compiler from reloading vector base pointers after std::atomic_signal_fence/cpuid 
+              */
+             template <typename barrier_tag>
+             static inline void execute_timer(
+                 const volatile timer::timer_tick_t* counter_ptr,
+                 timer::timer_tick_t* vm_buf,
+                 timer::timer_tick_t* ref_buf,
+                 size_t batch_size,
+                 size_t local_max_attempts,
+                 u32 ct_seed,
+                 size_t& valid,
+                 size_t& invalid
+             ) noexcept {
+                 while (valid < batch_size && invalid < local_max_attempts) {
+                     timer::timer_tick_t r_pre = 0, r_post = 0, v_pre = 0, v_post = 0, sync = 0;
+
+                     sync = *counter_ptr;
+                     while (*counter_ptr == sync);
+                     sync = *counter_ptr;
+                     while (*counter_ptr == sync);
+
+                     r_pre = *counter_ptr;
+                     std::atomic_signal_fence(std::memory_order_acq_rel);
+                     timer::config::emit_barrier(barrier_tag());
+                     std::atomic_signal_fence(std::memory_order_acq_rel);
+                     r_post = *counter_ptr;
+
+                     sync = *counter_ptr;
+                     while (*counter_ptr == sync);
+                     sync = *counter_ptr;
+                     while (*counter_ptr == sync);
+
+                     v_pre = *counter_ptr;
+                     std::atomic_signal_fence(std::memory_order_seq_cst);
+                #if (VMAWARE_GCC || VMAWARE_CLANG)  
+                     size_t a = 0;
+                     size_t b = 0, c = 0, d = 0;
+                     __asm__ volatile (
+                         "cpuid"
+                         : "+a"(a), "=b"(b), "=c"(c), "=d"(d)
+                     );
+                #else
+                     int dummy[4];
+                     __cpuid(dummy, 0);
+                #endif
+                     std::atomic_signal_fence(std::memory_order_seq_cst);
+                     v_post = *counter_ptr;
+
+                     if (v_post > v_pre && r_post > r_pre) {
+                         vm_buf[valid] = v_post - v_pre;
+                         ref_buf[valid] = r_post - r_pre;
+                         valid++;
+                     }
+                     else {
+                         invalid++;
+                     }
+
+                     timer::engine::burn_random_cycles(ct_seed, v_post, r_post);
+                 }
              }
 
             [[nodiscard]] static timer_tick_t calculate_latency(const std::vector<timer_tick_t>& samples_in) {
@@ -2157,39 +2318,20 @@ public:
                 /* Compute the average of the middle 50% and round to the nearest integer */
                 return static_cast<timer_tick_t>((sum / count) + 0.5);
             }
-
-            static VMAWARE_FORCE_INLINE void burn_random_cycles(const u32 ct_seed, const timer_tick_t v_post, const timer_tick_t r_post) noexcept {
-                /*
-                 * The internal pseudo-random number generator (PRNG) variables like u64 seed and volatile u64 x can be kept as u64
-                 * because they are simple register-only PRNG arithmetic and benefit from the extra 64-bit entropy space even on 32-bit platforms
-                 */
-                u64 seed = ct_seed;
-                seed ^= static_cast<u64>(reinterpret_cast<std::uintptr_t>(&seed));
-                seed ^= static_cast<u64>(reinterpret_cast<std::uintptr_t>(&v_post)) << 1;
-                seed ^= static_cast<u64>(reinterpret_cast<std::uintptr_t>(&r_post)) << 2;
-                seed ^= seed >> 33;
-                seed *= 0xff51afd7ed558ccdULL;
-                seed ^= seed >> 33;
-                seed *= 0xc4ceb9fe1a85ec53ULL;
-                seed ^= seed >> 33;
-
-                /* 64u is the minimum amount of work every time, 0x1FFu controls how much the count varies */
-                const u32 rounds = 64u + static_cast<u32>(seed & 0x7FFu);
-                volatile u64 x = seed | 1ULL;
-
-                for (u32 i = 0; i < rounds; ++i) {
-                    x = x * 6364136223846793005ULL + 1ULL;
-                    x ^= x >> 17;
-                }
-
-                std::atomic_signal_fence(std::memory_order_acq_rel);
-            }
         };
     };
     #endif
 
     /* Memory related functions */
     struct memory {
+        struct fault_info {
+            DWORD code = 0;
+            DWORD num_params = 0;
+            ULONG_PTR access_type = 0; /* ExceptionInformation[0]: 0=read, 1=write, 8=DEP */
+            ULONG_PTR fault_addr = 0;  /* ExceptionInformation[1]: faulting address (CR2) */
+            ULONG_PTR insn_addr = 0;   /* ExceptionAddress: faulting RIP/EIP */
+        };
+
         /* Uninstrumented indirect-call invokers */
         VMAWARE_NO_CFG static void execute(const void* pointer) noexcept {
             if (pointer == nullptr) {
@@ -2244,14 +2386,35 @@ public:
             return exception_status;
         }
 
-        inline static DWORD execute_handler(const void* pointer) noexcept {
+        static LONG record_fault(const EXCEPTION_POINTERS* ep, fault_info* out_info) noexcept {
+            if (out_info && ep && ep->ExceptionRecord) {
+                const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
+                out_info->code = rec->ExceptionCode;
+                out_info->num_params = rec->NumberParameters;
+                out_info->insn_addr = reinterpret_cast<ULONG_PTR>(rec->ExceptionAddress);
+                if (rec->NumberParameters >= 2) {
+                    out_info->access_type = rec->ExceptionInformation[0];
+                    out_info->fault_addr = rec->ExceptionInformation[1];
+                }
+            }
+            return EXCEPTION_EXECUTE_HANDLER;
+        }
+
+        inline static DWORD execute_handler(const void* pointer, fault_info* out_info = nullptr) noexcept {
+            if (out_info) {
+                *out_info = {};
+            }
             DWORD exception_status = 0;
             __try {
                 execute(pointer);
             }
-            __except (exception_status = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {}
+            __except (
+                exception_status = GetExceptionCode(),
+                record_fault(GetExceptionInformation(), out_info)
+                ) {
+            }
             return exception_status;
-        };
+        }
 
         static inline void get_function(
             const HMODULE module,
@@ -3385,7 +3548,7 @@ public:
 
                     size_t offset = first_event_size;
 
-                    constexpr const wchar_t* wide_targets[] = {
+                    static constexpr const wchar_t* wide_targets[] = {
                         L"hvix64.exe",      /* Intel x64 Hypervisor */
                         L"hvax64.exe",      /* AMD x64 Hypervisor */
                         L"hvaa64.exe",      /* ARM64 Hypervisor */
@@ -3401,7 +3564,7 @@ public:
                         L"hiberrsm.exe"     /* Hibernation Resume */
                     };
 
-                    constexpr const char* narrow_targets[] = {
+                    static constexpr const char* narrow_targets[] = {
                         "hvix64.exe",
                         "hvax64.exe",
                         "hvaa64.exe",
@@ -4589,6 +4752,10 @@ public:
             return core::add(brand_enum::SIMPLEVISOR);
         }
 
+        if (util::hyper_x() == HYPERV_HOST) {
+            return false;
+        }
+
         if (cpu::is_intel()) {
             const bool has_leaf_b = cpu::is_leaf_supported(cpu::leaf::ext_topology);
             const bool has_leaf_1f = cpu::is_leaf_supported(cpu::leaf::v2_ext_topology);
@@ -4599,20 +4766,79 @@ public:
             }
 
             u32 l1_eax = 0;
-            u32 l1_ebx = 0; 
-            u32 l1_ecx = 0; 
+            u32 l1_ebx = 0;
+            u32 l1_ecx = 0;
             u32 l1_edx = 0;
-            
+
             u32 vb_eax = 0;
-            u32 vb_ebx = 0; 
-            u32 vb_ecx = 0; 
+            u32 vb_ebx = 0;
+            u32 vb_ecx = 0;
             u32 vb_edx = 0;
-            
+
             u32 v1f_eax = 0;
-            u32 v1f_ebx = 0; 
-            u32 v1f_ecx = 0; 
+            u32 v1f_ebx = 0;
+            u32 v1f_ecx = 0;
             u32 v1f_edx = 0;
 
+            u32 initial_apic_id = 0;
+
+        #if (VMAWARE_WINDOWS)
+            constexpr KAFFINITY one = 1;
+            const HANDLE current_thread = reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(-2));
+
+            GROUP_AFFINITY prev{};
+            if (!GetThreadGroupAffinity(current_thread, &prev)) {
+                return false;
+            }
+            GROUP_AFFINITY aff{ prev.Mask & (~prev.Mask + one), prev.Group,{} };
+            if (!SetThreadGroupAffinity(current_thread, &aff, nullptr)) {
+                return false;
+            }
+
+            cpu::cpuid(l1_eax, l1_ebx, l1_ecx, l1_edx, cpu::leaf::features, 0);
+
+            if (has_leaf_b) {
+                cpu::cpuid(vb_eax, vb_ebx, vb_ecx, vb_edx, cpu::leaf::ext_topology, 0);
+            }
+
+            if (has_leaf_1f) {
+                cpu::cpuid(v1f_eax, v1f_ebx, v1f_ecx, v1f_edx, cpu::leaf::v2_ext_topology, 0);
+            }
+
+            SetThreadGroupAffinity(current_thread, &prev, nullptr);
+
+            initial_apic_id = (l1_ebx >> 24) & 0xFF; /* Initial APIC ID */
+        #elif (VMAWARE_LINUX)
+            const pthread_t self = pthread_self();
+            cpu_set_t prev{}, aff{};
+            if (pthread_getaffinity_np(self, sizeof(prev), &prev) != 0) {
+                return false;
+            }
+            CPU_ZERO(&aff);
+            for (int i = 0; i < CPU_SETSIZE; ++i) {
+                if (CPU_ISSET(i, &prev)) {
+                    CPU_SET(i, &aff);
+                    break;
+                }
+            }
+            if (pthread_setaffinity_np(self, sizeof(aff), &aff) != 0) {
+                return false;
+            }
+
+            cpu::cpuid(l1_eax, l1_ebx, l1_ecx, l1_edx, cpu::leaf::features, 0);
+
+            if (has_leaf_b) {
+                cpu::cpuid(vb_eax, vb_ebx, vb_ecx, vb_edx, cpu::leaf::ext_topology, 0);
+            }
+
+            if (has_leaf_1f) {
+                cpu::cpuid(v1f_eax, v1f_ebx, v1f_ecx, v1f_edx, cpu::leaf::v2_ext_topology, 0);
+            }
+
+            pthread_setaffinity_np(self, sizeof(prev), &prev);
+
+            initial_apic_id = (l1_ebx >> 24) & 0xFF; /* Initial APIC ID */
+        #else
             u32 aba_start = 0;
             u32 aba_end = 0;
 
@@ -4638,8 +4864,8 @@ public:
                 cpu::cpuid(unused, l1_ebx, unused, unused, cpu::leaf::features, 0);
                 aba_end = (l1_ebx >> 24) & 0xFF;
 
-                if (aba_start == aba_end || ++retries >= 8) { 
-                    break; 
+                if (aba_start == aba_end || ++retries >= 8) {
+                    break;
                 }
             }
 
@@ -4651,7 +4877,8 @@ public:
                 return false;
             }
 
-            const u32 initial_apic_id = aba_start;
+            initial_apic_id = aba_start;
+        #endif
 
             /* Check Leaf 0x0B against Leaf 1 */
             if (has_leaf_b) {
@@ -4716,7 +4943,72 @@ public:
             }
         }
 
-        return false;
+        constexpr u32 invalid_leaf = 0x04201337u;
+        constexpr u32 hv_leaf = 0x40000000u;
+        constexpr u32 subleaf = 0u;
+        std::array<i32, 4> inv{}, hv{};
+
+        #if (VMAWARE_WINDOWS)
+            constexpr KAFFINITY one = 1;
+            const HANDLE current_thread = reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(-2));
+
+            GROUP_AFFINITY prev{};
+            if (!GetThreadGroupAffinity(current_thread, &prev)) {
+                return false;
+            }
+            GROUP_AFFINITY aff{ prev.Mask & (~prev.Mask + one), prev.Group,{} };
+            if (!SetThreadGroupAffinity(current_thread, &aff, nullptr)) {
+                return false;
+            }
+
+            cpu::cpuid(inv.data(), invalid_leaf, subleaf);
+            cpu::cpuid(hv.data(), hv_leaf, subleaf);
+
+            SetThreadGroupAffinity(current_thread, &prev, nullptr);
+            return inv != hv;
+        #elif (VMAWARE_LINUX)
+            const pthread_t self = pthread_self();
+            cpu_set_t prev{}, aff{};
+            if (pthread_getaffinity_np(self, sizeof(prev), &prev) != 0) {
+                return false;
+            }
+            CPU_ZERO(&aff);
+            for (int i = 0; i < CPU_SETSIZE; ++i) {
+                if (CPU_ISSET(i, &prev)) {
+                    CPU_SET(i, &aff);
+                    break;
+                }
+            }
+            if (pthread_setaffinity_np(self, sizeof(aff), &aff) != 0) {
+                return false;
+            }
+
+            cpu::cpuid(inv.data(), invalid_leaf, subleaf);
+            cpu::cpuid(hv.data(), hv_leaf, subleaf);
+
+            pthread_setaffinity_np(self, sizeof(prev), &prev);
+            return inv != hv;
+        #elif (VMAWARE_APPLE)
+            auto apic_id = []() noexcept -> u32 {
+                u32 a = 0u, b = 0u, c = 0u, d = 0u;
+                cpu::cpuid(a, b, c, d, 0u, 0u);
+                if (a >= 0x0Bu) {
+                    cpu::cpuid(a, b, c, d, 0x0Bu, 0u);
+                    return d;
+                }
+                cpu::cpuid(a, b, c, d, 1u, 0u);
+                return b >> 24;
+            };
+
+            for (u32 i = 0u; i < 4u; ++i) {
+                const u32 before = apic_id();
+                cpu::cpuid(inv.data(), invalid_leaf, subleaf);
+                cpu::cpuid(hv.data(), hv_leaf, subleaf);
+                if (before == apic_id()) {
+                    return inv != hv;
+                }
+            }
+        #endif
     #endif
     }
                 
@@ -4761,6 +5053,14 @@ public:
                 return false;
             }
 
+            bool has_sse2 = false;
+            const timer::config::serialize_mode barrier_mode = timer::config::detect_serialize_mode(has_sse2);
+            if (!has_sse2 && barrier_mode != timer::config::serialize_mode::serialize_insn) {
+                vma_debug("TIMER: CPU lacks SSE2 support for fence-based timing");
+                return false;
+            }
+            vma_debug("TIMER: Barrier mode (0=SERIALIZE, 1=LFENCE, 2=MFENCE): ", static_cast<int>(barrier_mode));
+
             const GROUP_AFFINITY trigger_affinity = timer::scheduler::get_mask(true);
             static GROUP_AFFINITY counter_affinity{};
             counter_affinity = timer::scheduler::get_mask(false);
@@ -4787,21 +5087,10 @@ public:
             }
 
             /* Calculation of minimum threshold for instrution latency */
-            constexpr double threshold = 2.75;
-            bool check_nested = false;
+            double threshold = 2.75;
             if (util::hyper_x() == HYPERV_HOST) {
                 vma_debug("TIMER: Hyper-V detected, running nested checks");
-                check_nested = true;
-            }
-
-            bool serialize_available = cpu::is_intel();
-            if (serialize_available) {
-                /* SERIALIZE requires Ice Lake or newer */
-                u32 l7_eax = 0, l7_ebx = 0, l7_ecx = 0, l7_edx = 0;
-                cpu::cpuid(l7_eax, l7_ebx, l7_ecx, l7_edx, cpu::leaf::ext_features, 0);
-                if (!(l7_edx & (1u << 14))) {
-                    serialize_available = false;
-                }
+                threshold = 200.0;
             }
 
             VMAWARE_CONSTEXPR const u32 ct_seed = timer::config::get_seed();
@@ -4813,10 +5102,9 @@ public:
             /* Pre-reserve active sample vectors to eliminate ANY dynamic heap allocations inside the trial loop */
             std::vector<timer::timer_tick_t> active_vm_samples, active_ref_samples;
             std::vector<timer::timer_tick_t> active_api_samples, active_db_samples;
-            if (!check_nested) {
-                active_vm_samples.reserve(batch_size);
-                active_ref_samples.reserve(batch_size);
-            }
+
+            active_vm_samples.reserve(batch_size);
+            active_ref_samples.reserve(batch_size);          
             active_api_samples.reserve(batch_size);
             active_db_samples.reserve(batch_size);
 
@@ -5027,7 +5315,7 @@ public:
             state.start_test.store(true, std::memory_order_release);
 
             /* Cache and CPU scheduler warm-up won't affect anything in the measurement loop, so ramp up frequency/P-states to a high non-AVX Turbo/P-state without vmexits */
-            timer::engine::warmup_cpu(serialize_available);
+            timer::engine::warmup_cpu(barrier_mode);
 
             /*
              * state is a static local variable, so accessing state.counter directly requires the compiler to resolve its address using RIP-relative addressing or base-plus-displacement addressing on every single iteration
@@ -5041,137 +5329,41 @@ public:
                 size_t invalid = 0;
 
                 /* Inside the timing windows, there must be zero memory output (no stack arrays can be written to), zero conditional branches and zero stack spilling (no register push/pops) */
-                if (!check_nested) {
-                    if (serialize_available) {
-                        while (valid < batch_size && invalid < local_max_attempts) {
-                            /* cpuid and serialize/lfence interpolated so that any turbo boost, thermal throttling, speculation (for the loop overhead itself, not for the serializing instructions), etc affects samples equally */
-                            timer::timer_tick_t r_pre = 0, r_post = 0, v_pre = 0, v_post = 0, sync = 0;
-
-                            /* This is done as a counter to both legitimate and malicious hypervisors interrupts that may pause the counter thread while we measure */
-                            sync = *counter_ptr;
-                            while (*counter_ptr == sync); /* Infer if counter got enough quantum momentum (so its currently scheduled) */
-
-                            /*
-                             * SERIALIZE/LFENCE check is before CPUID on purpose, so that possible pauses when cpuid is executed do not affect SERIALIZE/LFENCE too. The hv needs to wait for cpuid to pause the thread
-                             * the amount of instructions (8 in case of LFENCE) are enough for the Cross-Core/Cross-CCD MESI RFO cache bounce in the data race so that the counter thread sees an increment
-                             */
-                            sync = *counter_ptr;
-                            VMAWARE_PREFETCH(counter_ptr, _MM_HINT_T0);
-                            while (*counter_ptr == sync); /* Fastest busy-waiting strategy, PAUSE can conditionally exit, calling APIs like SwitchToThread() would be even worse */
-
-                            r_pre = *counter_ptr;
-                            std::atomic_signal_fence(std::memory_order_acq_rel);
-                            _serialize();
-                            std::atomic_signal_fence(std::memory_order_acq_rel);
-                            r_post = *counter_ptr;
-
-                            sync = *counter_ptr;
-                            while (*counter_ptr == sync); /* sync to our counter tick again by spam hitting L3 */
-                            sync = *counter_ptr;
-                            VMAWARE_PREFETCH(counter_ptr, _MM_HINT_T0);
-                            while (*counter_ptr == sync); /* and again */
-
-                            v_pre = *counter_ptr;
-                            std::atomic_signal_fence(std::memory_order_seq_cst); /* _ReadWriteBarrier() aka dont emit runtime fences */
-                        #if (VMAWARE_GCC || VMAWARE_CLANG)  
-                            size_t a = 0;
-                            size_t b = 0, c = 0, d = 0;
-                            __asm__ volatile (
-                                "cpuid"
-                                : "+a"(a), "=b"(b), "=c"(c), "=d"(d)
-                            );
-                        #else   
-                            int dummy[4];
-                            __cpuid(dummy, 0);
-                        #endif
-                            std::atomic_signal_fence(std::memory_order_seq_cst);
-                            v_post = *counter_ptr;
-
-                            /* We dont filter by cycles spent here (for example by querying thread cycle time) because the kernel would use TSC and the point of this function is to not use TSC or any other clock */
-                            if (v_post > v_pre && r_post > r_pre) {
-                                vm_samples[valid] = v_post - v_pre;
-                                ref_samples[valid] = r_post - r_pre;
-                                valid++;
-                            }
-                            else {
-                                invalid++;
-                            }
-
-                            /* Burn cycles executing a random number of instructions in each loop iteration, so that the hypervisor doesn't know when to pause the counter thread */
-                            timer::engine::burn_random_cycles(ct_seed, v_post, r_post);
-                        }
-                    }
-                    else {
-                        while (valid < batch_size && invalid < local_max_attempts) {
-                            /* This block's logic is the same as above but using LFENCE instead of SERIALIZE, read code comments above */
-                            timer::timer_tick_t r_pre = 0, r_post = 0, v_pre = 0, v_post = 0, sync = 0;
-
-                            sync = *counter_ptr;
-                            while (*counter_ptr == sync);
-                            sync = *counter_ptr;
-                            VMAWARE_PREFETCH(counter_ptr, _MM_HINT_T0);
-                            while (*counter_ptr == sync);
-
-                            r_pre = *counter_ptr;
-                            std::atomic_signal_fence(std::memory_order_acq_rel);
-                            _mm_lfence(); _mm_lfence(); _mm_lfence(); _mm_lfence();
-                            _mm_lfence(); _mm_lfence(); _mm_lfence(); _mm_lfence();
-                            std::atomic_signal_fence(std::memory_order_acq_rel);
-                            r_post = *counter_ptr;
-
-                            sync = *counter_ptr;
-                            while (*counter_ptr == sync);
-                            sync = *counter_ptr;
-                            VMAWARE_PREFETCH(counter_ptr, _MM_HINT_T0);
-                            while (*counter_ptr == sync);
-
-                            v_pre = *counter_ptr;
-                            std::atomic_signal_fence(std::memory_order_seq_cst);
-                        #if (VMAWARE_GCC || VMAWARE_CLANG)
-                            size_t a = 0;
-                            size_t b = 0, c = 0, d = 0;
-                            __asm__ volatile (
-                                "cpuid"
-                                : "+a"(a), "=b"(b), "=c"(c), "=d"(d)
-                            );
-                            #else   
-                            int dummy[4];
-                            __cpuid(dummy, 0);
-                        #endif
-                            std::atomic_signal_fence(std::memory_order_seq_cst);
-                            v_post = *counter_ptr;
-
-                            if (v_post > v_pre && r_post > r_pre) {
-                                vm_samples[valid] = v_post - v_pre;
-                                ref_samples[valid] = r_post - r_pre;
-                                valid++;
-                            }
-                            else {
-                                invalid++;
-                            }
-
-                            timer::engine::burn_random_cycles(ct_seed, v_post, r_post);
-                        }
-                    }
-
-                    if (valid > 0) {
-                        /* Discard the unused default-initialized zero-elements */
-                        active_vm_samples.assign(vm_samples.begin(), vm_samples.begin() + valid);
-                        active_ref_samples.assign(ref_samples.begin(), ref_samples.begin() + valid);
-
-                        /* Check for lowest dense cluster with no interrupt spikes, filter noise we can't directly detect (SMIs, NMIs, etc) */
-                        const timer::timer_tick_t cpuid_l = timer::engine::calculate_latency(active_vm_samples);
-                        const timer::timer_tick_t ref_l = timer::engine::calculate_latency(active_ref_samples);
-
-                        /* Record the cleanest/lowest latency observed across the independent trials */
-                        if (cpuid_l < best_cpuid_l) {
-                            best_cpuid_l = cpuid_l;
-                        }
-                        if (ref_l < best_ref_l) {
-                            best_ref_l = ref_l;
-                        }
-                    }
+                switch (barrier_mode) {
+                case timer::config::serialize_mode::serialize_insn:
+                    timer::engine::execute_timer<timer::config::serialize_insn_tag>(
+                        counter_ptr, vm_samples.data(), ref_samples.data(),
+                        batch_size, local_max_attempts, ct_seed, valid, invalid
+                    );
+                    break;
+                case timer::config::serialize_mode::lfence:
+                    timer::engine::execute_timer<timer::config::lfence_tag>(
+                        counter_ptr, vm_samples.data(), ref_samples.data(),
+                        batch_size, local_max_attempts, ct_seed, valid, invalid
+                    );
+                    break;
+                case timer::config::serialize_mode::mfence:
+                    timer::engine::execute_timer<timer::config::mfence_tag>(
+                        counter_ptr, vm_samples.data(), ref_samples.data(),
+                        batch_size, local_max_attempts, ct_seed, valid, invalid
+                    );
+                    break;
                 }
+
+                if (valid > 0) {
+                    active_vm_samples.assign(vm_samples.begin(), vm_samples.begin() + valid);
+                    active_ref_samples.assign(ref_samples.begin(), ref_samples.begin() + valid);
+
+                    const timer::timer_tick_t cpuid_l = timer::engine::calculate_latency(active_vm_samples);
+                    const timer::timer_tick_t ref_l = timer::engine::calculate_latency(active_ref_samples);
+
+                    if (cpuid_l < best_cpuid_l) {
+                        best_cpuid_l = cpuid_l;
+                    }
+                    if (ref_l < best_ref_l) {
+                        best_ref_l = ref_l;
+                    }
+                }               
 
                 valid = 0;
                 invalid = 0;
@@ -5191,7 +5383,6 @@ public:
                     sync = *counter_ptr;
                     while (*counter_ptr == sync);
                     sync = *counter_ptr;
-                    VMAWARE_PREFETCH(counter_ptr, _MM_HINT_T0);
                     while (*counter_ptr == sync);
 
                     db_pre = *counter_ptr;
@@ -5203,7 +5394,6 @@ public:
                     sync = *counter_ptr;
                     while (*counter_ptr == sync);
                     sync = *counter_ptr;
-                    VMAWARE_PREFETCH(counter_ptr, _MM_HINT_T0);
                     while (*counter_ptr == sync);
 
                     ctx.ContextFlags = CONTEXT_FULL;
@@ -5250,34 +5440,30 @@ public:
             cleanup();
 
             constexpr auto uninitialized_tick = (std::numeric_limits<timer::timer_tick_t>::max)();
-            const bool invalid_measurement = (!check_nested && best_ref_l == uninitialized_tick && best_cpuid_l == uninitialized_tick) || (best_db_l == uninitialized_tick && best_api_l == uninitialized_tick);
-
+            const bool invalid_measurement = (best_ref_l == uninitialized_tick && best_cpuid_l == uninitialized_tick) || (best_db_l == uninitialized_tick && best_api_l == uninitialized_tick);
             bool hypervisor_detected = false;
 
-            /* Analyze instruction latency results and report exactly what VMAware found */
+            /* Analyze latency and report exactly what VMAware found */
             if (!invalid_measurement) {
-                if (!check_nested) {
-                    /* VMM = Time spent in hypervisor and bare metal; nVMM = Time spent in bare metal */
-                    const double latency_ratio = best_ref_l ? (double)best_cpuid_l / (double)best_ref_l : 0;
-                    vma_debug("TIMER: CPU supports SERIALIZE: ", serialize_available);
-                    vma_debug("TIMER: Instruction > VMM -> ", best_cpuid_l, " | nVMM -> ", best_ref_l, " | Ratio -> ", latency_ratio);
+                /* VMM = Time spent in hypervisor and bare metal; nVMM = Time spent in bare metal */
+                const double latency_ratio = best_ref_l ? (double)best_cpuid_l / (double)best_ref_l : 0;
+                vma_debug("TIMER: Instruction > VMM -> ", best_cpuid_l, " | nVMM -> ", best_ref_l, " | Ratio -> ", latency_ratio);
 
-                    /* High latency can occur even with CPUID interception disabled if vCPU pinning is not 1:1, thus detecting the hypervisor, as this is a cache-based counter */
-                    if (latency_ratio >= threshold) {
-                        vma_debug("TIMER: Detected #VMEXIT latency");
-                        hypervisor_detected = true;
-                    }
-                    else if (best_cpuid_l >= 12000 || best_ref_l >= 12000) { /* If latency is abnormally high, it means something was spamming interrupts */
-                        vma_debug("TIMER: Detected artificial IPI delivery to timing threads");
-                        hypervisor_detected = true;
-                    }
+                /* High latency can occur even with CPUID interception disabled if vCPU pinning is not 1:1, thus detecting the hypervisor, as this is a cache-based counter */
+                if (latency_ratio >= threshold) {
+                    vma_debug("TIMER: Detected #VMEXIT latency");
+                    hypervisor_detected = true;
                 }
-
+                else if (best_cpuid_l >= 12000 || best_ref_l >= 12000) { /* If latency is abnormally high, it means something was spamming interrupts */
+                    vma_debug("TIMER: Detected artificial IPI delivery to timing threads");
+                    hypervisor_detected = true;
+                }
+                
                 const double exception_ratio = best_db_l ? (double)best_db_l / (double)best_api_l : 0.0;
                 vma_debug("TIMER: Exception > VMM -> ", best_db_l, " | nVMM -> ", best_api_l, " | Ratio -> ", exception_ratio);
 
                 if (exception_ratio >= 2.5) {
-                    vma_debug("TIMER: Detected #DB interception latency");
+                    vma_debug("TIMER: Detected #DB interception latency OR L0 hypervisor disabling #DB while running Hyper-V");
                     hypervisor_detected = true;
                 }
             }
@@ -6818,26 +7004,26 @@ public:
         };
     #pragma pack(pop)
 
-        constexpr std::array<const char*, 22> targets = { {
+        constexpr std::array<const char*, 21> targets = { {
             "Parallels Software", "Parallels(R)",
             "innotek",            "Oracle",   "VirtualBox", "vbox", "VBOX",
             "VMware, Inc.",       "VMware",   "VMWARE",     "VMW0003",
-            "QEMU",               "pc-q35",   "Q35 +",      "BOCHS",
+            "QEMU",               "pc-q35",   "Q35 +",      
             "ovmf",               "edk ii unknown", "WAET", "S3 Corp.", "VS2005R2",
             "BXPC",               "Xen"
         } };
 
-        constexpr std::array<brand_enum, 22> brands_map = { {
+        constexpr std::array<brand_enum, 21> brands_map = { {
             brand_enum::PARALLELS,  brand_enum::PARALLELS,
             brand_enum::VBOX,       brand_enum::VBOX,       brand_enum::VBOX,       brand_enum::VBOX,       brand_enum::VBOX,
             brand_enum::VMWARE,     brand_enum::VMWARE,     brand_enum::VMWARE,     brand_enum::VMWARE,
-            brand_enum::QEMU,       brand_enum::QEMU,       brand_enum::QEMU,       brand_enum::BOCHS,
+            brand_enum::QEMU,       brand_enum::QEMU,       brand_enum::QEMU,       
             brand_enum::NULL_BRAND, brand_enum::NULL_BRAND, brand_enum::NULL_BRAND, brand_enum::NULL_BRAND, brand_enum::NULL_BRAND,
             brand_enum::BOCHS,      brand_enum::XEN
         } };
 
         struct array_validator {
-            static constexpr bool verify_no_nulls(const std::array<const char*, 22>& arr, size_t i) {
+            static constexpr bool verify_no_nulls(const std::array<const char*, 21>& arr, size_t i) {
                 return (i == arr.size())
                     ? true
                     : (arr[i] != nullptr && verify_no_nulls(arr, i + 1));
@@ -6900,8 +7086,10 @@ public:
                     dsdt_oem_id[6] = '\0';
                 }
 
+                const bool is_aml_table = (std::memcmp(header.signature, "DSDT", 4) == 0) || (std::memcmp(header.signature, "SSDT", 4) == 0);
+
                 /* 1) AML Bytecode inspection */
-                {
+                if (is_aml_table) {
                     /*
                      * OperationRegion (DBG, SystemIO, 0x0402, One)
                      * AML byte sequence: ExtOpPrefix (0x5B), OpRegionOp (0x80), 'D', 'B', 'G', '_' (0x5F padding), SystemIO (0x01), WordPrefix (0x0B), 0x02, 0x04, One (0x01)
@@ -7083,8 +7271,75 @@ public:
                     /* Zeroed S5 Sleep State SLP_TYP package */
                     {
                         /* NameOp (0x08), '_', 'S', '5', '_', PackageOp (0x12), PkgLength (0x06), NumElements (0x04), Zero, Zero, Zero, Zero */
-                        constexpr u8 qemu_s5_sig[] = { 0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12, 0x06, 0x04, 0x00, 0x00, 0x00, 0x00 };
-                        if (find_pattern(reinterpret_cast<const char*>(qemu_s5_sig), sizeof(qemu_s5_sig))) {
+                        auto match_zeroed_s5 = [&]() noexcept -> bool {
+                            if (std::memcmp(header.oem_id, "BOCHS ", 6) == 0) {
+                                return false;
+                            }
+
+                            size_t i = 0;
+                            while (i + 10 <= buffer_len) {
+                                const void* hit = std::memchr(buffer + i, 0x08, buffer_len - i); /* NameOp */
+                                if (!hit) {
+                                    return false;
+                                }
+
+                                const size_t pos = static_cast<const u8*>(hit) - buffer;
+                                size_t p = pos + 1;
+
+                                /* Optional RootChar ('\') followed by "_S5_" */
+                                if (p < buffer_len && buffer[p] == 0x5C) {
+                                    ++p;
+                                }
+                                if (p + 7 > buffer_len || std::memcmp(buffer + p, "_S5_", 4) != 0) {
+                                    i = pos + 1;
+                                    continue;
+                                }
+                                p += 4;
+
+                                /* PackageOp (0x12), 1-byte PkgLength (< 0x40), NumElements (2..4) */
+                                if (buffer[p] != 0x12) {
+                                    i = pos + 1;
+                                    continue;
+                                }
+                                const u8 pkg_len = buffer[p + 1];
+                                const u8 num_elem = buffer[p + 2];
+
+                                if (pkg_len < 4 || pkg_len >= 0x40 || num_elem < 2 || num_elem > 4) {
+                                    i = pos + 1;
+                                    continue;
+                                }
+                                if (p + 1 + pkg_len > buffer_len) {
+                                    i = pos + 1;
+                                    continue;
+                                }
+
+                                size_t cur = p + 3;
+                                const size_t pkg_end = p + 1 + pkg_len;
+                                bool all_zero = true;
+
+                                for (u8 e = 0; e < num_elem; ++e) {
+                                    if (cur < pkg_end && buffer[cur] == 0x00) { /* ZeroOp */
+                                        ++cur;
+                                    }
+                                    else if (cur + 1 < pkg_end && buffer[cur] == 0x0A && buffer[cur + 1] == 0x00) { /* BytePrefix 0x00 */
+                                        cur += 2;
+                                    }
+                                    else {
+                                        all_zero = false;
+                                        break;
+                                    }
+                                }
+
+                                if (all_zero && cur == pkg_end) {
+                                    return true;
+                                }
+
+                                i = pos + 1;
+                            }
+                            return false;
+                        };
+
+                        if (match_zeroed_s5()) {
                             vma_debug("FIRMWARE: Detected QEMU zeroed _S5 SLP_TYP package");
                             return core::add(brand_enum::QEMU);
                         }
@@ -10958,6 +11213,9 @@ public:
         bool detected = false;
         brand_enum detected_brand = brand_enum::NULL_BRAND;
 
+        bool found_vmgen = false;
+        bool found_vmgid = false;
+
         constexpr wchar_t target_vmgen[] = L"VmGenerationCounter";
         constexpr size_t target_vmgen_len = (sizeof(target_vmgen) / sizeof(wchar_t)) - 1;
 
@@ -11033,14 +11291,14 @@ public:
 
             /* VmGenerationCounter and VmGid are created by the Hyper-V VM Bus provider */
             if (effective_len == target_vmgen_len && _wcsnicmp(wname, target_vmgen, target_vmgen_len) == 0) {
-                vma_debug("KERNEL_OBJECTS: Detected VmGenerationCounter");
-                detected = true;
-                detected_brand = brand_enum::HYPERV;
-                break;
+                found_vmgen = true;
+            }
+            else if (effective_len == target_vmgid_len && _wcsnicmp(wname, target_vmgid, target_vmgid_len) == 0) {
+                found_vmgid = true;
             }
 
-            if (effective_len == target_vmgid_len && _wcsnicmp(wname, target_vmgid, target_vmgid_len) == 0) {
-                vma_debug("KERNEL_OBJECTS: Detected VmGid");
+            if (found_vmgen && found_vmgid) {
+                vma_debug("KERNEL_OBJECTS: Detected VmGenerationCounter and VmGid");
                 detected = true;
                 detected_brand = brand_enum::HYPERV;
                 break;
@@ -12243,26 +12501,47 @@ public:
         }
 
         const void* stubs[2] = { vmcall_stub, vmmcall_stub };
-        bool is_kvm_detected = false;
+        const bool is_intel = cpu::is_intel();
+        const bool is_amd = cpu::is_amd();
 
         for (int i = 0; i < 2; ++i) {
-            const DWORD exception_status = memory::execute_handler(stubs[i]);
+            memory::fault_info info{};
+            const DWORD exception_status = memory::execute_handler(stubs[i], &info);
             const bool fault_hit = (exception_status != 0);
 
             if (!fault_hit) {
                 /* If no exception occurs, then a hypervisor intercepted and handled it. Default behavior on latest KVM */
-                is_kvm_detected = true;
                 vma_debug("KVM_INTERCEPTION: Detected a hypervisor intercepting hypercalls");
+                return true;
             }
-            else if (exception_status == EXCEPTION_ACCESS_VIOLATION || exception_status == EXCEPTION_IN_PAGE_ERROR) {
-                /* Expected #UD became a page-fault-related exception instead. KVM's instruction patching quirk is present. Only occurs on old KVM */
-                vma_debug("KVM_INTERCEPTION: Detected KVM attempting to patch instructions on the fly");
-                is_kvm_detected = true;
-                break;
+
+            /* Cross-vendor hypercall patching quirk only applies to VMMCALL on Intel or VMCALL on AMD */
+            const bool is_cross_vendor =
+                (i == 1 && is_intel) ||
+                (i == 0 && is_amd);
+
+            if (is_cross_vendor &&
+                (exception_status == EXCEPTION_ACCESS_VIOLATION || exception_status == EXCEPTION_IN_PAGE_ERROR)) {
+                /*
+                 * KVM_X86_QUIRK_FIX_HYPERCALL_INSN attempts a 3-byte write over the faulting
+                 * instruction itself, producing a write #PF (ExceptionInformation[0] == 1)
+                 * whose CR2 (ExceptionInformation[1]) falls within [ExceptionAddress, ExceptionAddress + 3).
+                 * Comparing against insn_addr also stays accurate under MSVC /INCREMENTAL ILT thunks.
+                 */
+                const bool is_write_pf = (info.num_params >= 2) && (info.access_type == 1);
+                const bool fault_at_insn =
+                    (info.insn_addr != 0) &&
+                    (info.fault_addr >= info.insn_addr) &&
+                    (info.fault_addr < info.insn_addr + 3);
+
+                if (is_write_pf && fault_at_insn) {
+                    vma_debug("KVM_INTERCEPTION: Detected KVM attempting to patch instructions on the fly");
+                    return true;
+                }
             }
         }
 
-        return is_kvm_detected;
+        return false;
     #endif
     }
 
@@ -12284,7 +12563,7 @@ public:
         }
 
         struct exception_handler {
-            static VMAWARE_NOINLINE LONG execute(const EXCEPTION_POINTERS* info, volatile DWORD* _exception_code) noexcept {
+            static VMAWARE_NOINLINE LONG execute(const EXCEPTION_POINTERS* info, volatile DWORD* _exception_code, const bool allow_gp = false) noexcept {
                 if (!info || !info->ExceptionRecord) {
                     return EXCEPTION_CONTINUE_SEARCH;
                 }
@@ -12292,7 +12571,12 @@ public:
                 const DWORD code = info->ExceptionRecord->ExceptionCode;
 
                 /* Only intercept expected instruction and debug traps */
-                if (code != EXCEPTION_SINGLE_STEP && code != EXCEPTION_ILLEGAL_INSTRUCTION) {
+                const bool is_expected =
+                    (code == EXCEPTION_SINGLE_STEP) ||
+                    (code == EXCEPTION_ILLEGAL_INSTRUCTION) ||
+                    (allow_gp && (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_PRIV_INSTRUCTION));
+
+                if (!is_expected) {
                     return EXCEPTION_CONTINUE_SEARCH;
                 }
 
@@ -12301,11 +12585,11 @@ public:
                 }
 
                 if (info->ContextRecord) {
-                #if (VMAWARE_X86_64)
+            #if (VMAWARE_X86_64)
                     info->ContextRecord->Rbx = info->ContextRecord->R8;
-                #elif (VMAWARE_X86_32)
+            #elif (VMAWARE_X86_32)
                     info->ContextRecord->Ebx = info->ContextRecord->Edi;
-                #endif
+            #endif
                 }
                 return EXCEPTION_EXECUTE_HANDLER;
             }
@@ -12324,7 +12608,7 @@ public:
              * the bad bytes (C7 B2) causing STATUS_ILLEGAL_INSTRUCTION
              */
             if (exc_code_cpuid == EXCEPTION_SINGLE_STEP) {
-                cpuid_is_vm = false; /* trap flag single-step exception triggered on CPUID */
+                cpuid_is_vm = false; /* Trap flag single-step exception triggered on CPUID */
             }
         }
 
@@ -12352,8 +12636,11 @@ public:
         __try {
             memory::execute(rdpru_singlestep_stub);
         }
-        __except (exception_handler::execute(GetExceptionInformation(), &exc_code_rdpru)) {
-            if (exc_code_rdpru == EXCEPTION_SINGLE_STEP) {
+        __except (exception_handler::execute(GetExceptionInformation(), &exc_code_rdpru, true)) {
+            /* CR4.TSD = 1 blocks user-mode RDPRU with #GP(0) */
+            if (exc_code_rdpru == EXCEPTION_SINGLE_STEP ||
+                exc_code_rdpru == EXCEPTION_ACCESS_VIOLATION ||
+                exc_code_rdpru == EXCEPTION_PRIV_INSTRUCTION) {
                 rdpru_is_vm = false;
             }
         }
@@ -12595,21 +12882,22 @@ public:
             return false; /* AMD CPUs only #UD if SVM is not active */
         }
 
-        /* 
-         * If we reach here, it means:
-         * 1. An exception was triggered, since we're executing at CPL3
-         * 2. That exception was not #UD, because the code would have returned in the branch above
-         * 3. EFER.SVME is 1, because the exception was not #UD, so SVM is active
-         * 
-         * If CPUID says SVM is not active (!svm_visible), it contradicts EFER.SVME being 1, it's a red flag
-         * If there was no exception at all (!fault_hit), it contradicts our current CPL3 privilege, it's a red flag
+        const bool is_gp =
+            (exception_status == EXCEPTION_ACCESS_VIOLATION) ||
+            (exception_status == EXCEPTION_PRIV_INSTRUCTION);
+
+        /*
+         * 1. If no exception occurred (!fault_hit), a hypervisor intercepted VMLOAD at CPL3
+         * 2. If CPUID says SVM is not active (!svm_visible) yet VMLOAD raised #GP instead of #UD,
+         *    a hypervisor leaked EFER.SVME = 1 into the guest context
          */
-        if (!svm_visible || !fault_hit) { /* Hypervisor spoofed call, buggy firmware, or AMD server CPU */
+        if (!fault_hit || (!svm_visible && is_gp)) {
             vma_debug("SVM_EXCEPTIONS: Detected SVM hypervisor hiding CPU capabilities");
             return core::add(brand_enum::NULL_BRAND, 150);
         }
 
-        return true; /* If we reach here, we're sure an exception occurs (fault_hit is true), but was not #UD (must be a #GP), confirming EFER.SVME being 1 */
+        /* svm_visible == true with #GP just means EFER.SVME is enabled on the host */
+        return false;
     #else
         return false;
     #endif  
@@ -13450,8 +13738,9 @@ public:
             const bool is_lenovo = string::contains_ci(manufacturer, "LENOVO");
             const bool is_hp = string::contains_ci(manufacturer, "HP") || string::contains_ci(manufacturer, "Hewlett-Packard");
             const bool is_acer = string::contains_ci(manufacturer, "Acer");
+            const bool is_dell = string::contains_ci(manufacturer, "Dell");
 
-            if (is_lenovo || is_hp || is_acer) {
+            if (is_lenovo || is_hp || is_acer || is_dell) {
                 vma_debug("TPM: Recognized OEM manufacturer which normally manufactures buggy firmware, skipping PCR mismatch check.");
                 free_resources();
                 return false;
@@ -13461,7 +13750,14 @@ public:
         /* Get raw log size and allocate log buffer */
         u32 log_size = 0;
         const TBS_RESULT hr_log_sz = p_tbsi_get_tcg_log_ex(0, nullptr, &log_size);
-        if (hr_log_sz != 0x80284005 && hr_log_sz != 0) {
+        if ((hr_log_sz != 0x80284005 && hr_log_sz != 0) || log_size == 0) {
+            free_resources();
+            return false;
+        }
+
+        u32 boot_log_size = 0;
+        const TBS_RESULT hr_boot_sz = p_tbsi_get_tcg_log_ex(2, nullptr, &boot_log_size); /* TBS_TCGLOG_SRTM_BOOT */
+        if ((hr_boot_sz != 0x80284005 && hr_boot_sz != 0) || boot_log_size != log_size) {
             free_resources();
             return false;
         }
@@ -13474,6 +13770,22 @@ public:
 
         const TBS_RESULT hr_log_rd = p_tbsi_get_tcg_log_ex(0, log_buffer, &log_size);
         if (hr_log_rd != 0) {
+            free_resources();
+            return false;
+        }
+
+        u8* const boot_log_buffer = static_cast<u8*>(std::malloc(boot_log_size));
+        if (!boot_log_buffer) {
+            free_resources();
+            return false;
+        }
+
+        const TBS_RESULT hr_boot_rd = p_tbsi_get_tcg_log_ex(2, boot_log_buffer, &boot_log_size);
+        const bool logs_match = (hr_boot_rd == 0) && (boot_log_size == log_size) && (std::memcmp(log_buffer, boot_log_buffer, log_size) == 0);
+        std::free(boot_log_buffer);
+
+        if (!logs_match) {
+            vma_debug("TPM: Current TCG log differs from clean boot log (sleep/hibernate resume), skipping PCR mismatch check.");
             free_resources();
             return false;
         }
@@ -13644,11 +13956,24 @@ public:
             std::memcpy(reconstructed_pcrs[pcr_idx], current_pcr, 32);
         }
 
+        auto is_uniform_byte = [](const u8* const buf, const u32 len, const u8 val) noexcept -> bool {
+            for (u32 i = 0; i < len; ++i) {
+                if (buf[i] != val) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         /* Compare logs with active system registers */
         for (u32 pcr_idx = 0; pcr_idx < 8; ++pcr_idx) {
             u8 actual_pcr[32] = { 0 };
             u32 actual_pcr_size = 0;
             if (read_tpm_pcr(h_tbs_context, pcr_idx, 0x000B, actual_pcr, &actual_pcr_size)) {
+                if (actual_pcr_size == 32 &&
+                    (is_uniform_byte(actual_pcr, 32, 0x00) || is_uniform_byte(actual_pcr, 32, 0xFF))) {
+                    continue;
+                }
                 if (actual_pcr_size != 32 || std::memcmp(actual_pcr, reconstructed_pcrs[pcr_idx], 32) != 0) {
                     if (pcr_idx != 0 && pcr_idx != 6) {
                         vma_debug("TPM: Detected mismatch on hardware PCR ", pcr_idx);
@@ -14122,6 +14447,44 @@ public:
 
         if (check_x87_overflow()) {
             vma_debug("EMULATION: Detected FPU overflow");
+            return true;
+        }
+
+        auto is_kuser_time_static = []() noexcept -> bool {
+            constexpr std::uintptr_t interrupt_time_addr = 0x7FFE0008u; /* KUSER_SHARED_DATA.InterruptTime */
+            constexpr int max_retries = 1024;
+            constexpr DWORD sleep_ms = 1; /* Reaches next default OS tick (15.625ms), even with timeBeginPeriod(1)/0.5ms resolution; 1ms guarantees a change from nt!KeTimeIncrement */
+
+            const auto* t = reinterpret_cast<const volatile u32*>(interrupt_time_addr);
+
+            u64 t1 = 0;
+            int i = 0;
+            for (; i < max_retries; ++i) {
+                const u32 hi = t[1];
+                const u32 lo = t[0];
+                if (hi == t[2]) {
+                    t1 = (static_cast<u64>(hi) << 32) | lo;
+                    break;
+                }
+            }
+            if (i == max_retries) {
+                return true;
+            }
+
+            SleepEx(sleep_ms, FALSE);
+
+            for (i = 0; i < max_retries; ++i) {
+                const u32 hi = t[1];
+                const u32 lo = t[0];
+                if (hi == t[2]) {
+                    return ((static_cast<u64>(hi) << 32) | lo) <= t1;
+                }
+            }
+            return true;
+        };
+
+        if (is_kuser_time_static()) {
+            vma_debug("EMULATION: Detected static KUSER_SHARED_DATA structure");
             return true;
         }
 
@@ -14962,11 +15325,11 @@ inline const std::array<VM::core::technique, VM::enum_size + 1>& VM::core::get_t
         #if (VMAWARE_WINDOWS)
             { VM::TRAP,{ 150, VM::trap } },
             { VM::KVM_INTERCEPTION,{ 150, VM::kvm_interception } },
-            { VM::SVM_EXCEPTIONS,{ 35, VM::svm_exceptions } },
+            { VM::SVM_EXCEPTIONS,{ 95, VM::svm_exceptions } },
             { VM::MEASURED_BOOT,{ 150, VM::measured_boot } },
             { VM::INTERRUPT_SHADOW,{ 150, VM::interrupt_shadow } },
             { VM::EIP_OVERFLOW,{ 150, VM::eip_overflow } },
-            { VM::SINGLE_STEP,{ 150, VM::single_step } },
+            { VM::SINGLE_STEP,{ 100, VM::single_step } },
             { VM::TPM,{ 45, VM::tpm } },
             { VM::VCPU_SCHEDULING,{ 100, VM::vcpu_scheduling } },
             { VM::NVRAM,{ 100, VM::nvram } },
@@ -14979,7 +15342,7 @@ inline const std::array<VM::core::technique, VM::enum_size + 1>& VM::core::get_t
             { VM::WINE,{ 150, VM::wine } },
             { VM::DBVM,{ 150, VM::dbvm } },
             { VM::UD,{ 100, VM::ud } },
-            { VM::DRIVERS,{ 100, VM::drivers } },
+            { VM::DRIVERS,{ 50, VM::drivers } },
             { VM::HANDLES,{ 100, VM::device_handles } },
             { VM::KERNEL_OBJECTS,{ 100, VM::kernel_objects } },
             { VM::EMULATION,{ 100, VM::emulation } },
@@ -14995,11 +15358,11 @@ inline const std::array<VM::core::technique, VM::enum_size + 1>& VM::core::get_t
 
         #if (VMAWARE_LINUX || VMAWARE_WINDOWS)
             { VM::FIRMWARE,{ 100, VM::firmware } },
+            { VM::DISK,{ 150, VM::disk } },
             { VM::DEVICES,{ 95, VM::devices } },
             { VM::SYSTEM_REGISTERS,{ 50, VM::system_registers } },
-            { VM::AZURE,{ 30, VM::azure } },
             { VM::BOOT_LOGO,{ 90, VM::boot_logo } },
-            { VM::DISK,{ 150, VM::disk } },
+            { VM::AZURE,{ 30, VM::azure } },
         #endif
 
         #if (VMAWARE_LINUX)
