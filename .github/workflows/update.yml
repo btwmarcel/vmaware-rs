@@ -78,7 +78,7 @@ jobs:
           - macos-26
 
           # Windows x86_64
-          - windows-2025
+          - windows-2022
 
           # Windows ARM64
           - windows-11-arm
