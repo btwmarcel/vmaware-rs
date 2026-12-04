@@ -447,6 +447,7 @@
     #include <csetjmp>      
     #include <pthread.h>     
     #include <sched.h>      
+    #include <sys/mman.h>
     #include <cerrno>   
 #elif (VMAWARE_APPLE)
     #if (VMAWARE_X86)
@@ -628,8 +629,16 @@
                 0x49, 0x89, 0x00,                           /* mov [r8], rax */
                 0xC3                                        /* ret */
             };
-            static const unsigned char dbvm_icebp_stub[] VMAWARE_SECTION = {
+            static const unsigned char icebp_stub[] VMAWARE_SECTION = {
+                            0xF1,                                           /* icebp */
+                            0xC3                                            /* ret */
+            };
+            static const unsigned char icebp_tf_stub[] VMAWARE_SECTION = {
+                0x9C,                                           /* pushfq */
+                0x48, 0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, /* or qword ptr [rsp], 0x100 (sets TF) */
+                0x9D,                                           /* popfq */
                 0xF1,                                           /* icebp */
+                0x90,                                           /* nop */
                 0xC3                                            /* ret */
             };
         #elif (VMAWARE_X86_32)
@@ -737,6 +746,7 @@ public:
         TPM, 
         VCPU_SCHEDULING,
         EMULATION,
+        ICEBP,
 
         /* Linux and Windows */
         SYSTEM_REGISTERS,
@@ -774,6 +784,7 @@ public:
         TEMPERATURE,
         CGROUP,
         PROCESSES,
+        MMIO,
 
         /* Linux and MacOS */
         THREAD_COUNT,
@@ -946,28 +957,28 @@ public:
     VM(VM&&) = delete;
 
     /* Compile-time checks */
-    static_assert(std::is_integral<brand_score_t>::value, "brand_score_t must map to an integral type.");
-    static_assert(enum_size == MULTIPLE, "enum_size must match the terminal element of the enum_flags.");
-    static_assert(MAX_BRANDS == static_cast<size_t>(brand_enum::NULL_BRAND) + 1, "MAX_BRANDS must account for all elements including NULL_BRAND.");
-    static_assert(enum_begin == 0, "enum_begin must start at 0.");
-    static_assert(enum_end == enum_size + 1, "enum_end boundary calculation mismatch.");
-    static_assert(technique_end == DEFAULT, "technique_end must match the transition point to settings flags.");
-    static_assert(settings_begin == DEFAULT, "settings_begin must align with the transition point.");
-    static_assert(settings_end == enum_end, "settings_end must align with the end of the flags.");
+    static_assert(std::is_integral<brand_score_t>::value, "VMAware: brand_score_t must map to an integral type.");
+    static_assert(enum_size == MULTIPLE, "VMAware: enum_size must match the terminal element of the enum_flags.");
+    static_assert(MAX_BRANDS == static_cast<size_t>(brand_enum::NULL_BRAND) + 1, "VMAware: MAX_BRANDS must account for all elements including NULL_BRAND.");
+    static_assert(enum_begin == 0, "VMAware: enum_begin must start at 0.");
+    static_assert(enum_end == enum_size + 1, "VMAware: enum_end boundary calculation mismatch.");
+    static_assert(technique_end == DEFAULT, "VMAware: technique_end must match the transition point to settings flags.");
+    static_assert(settings_begin == DEFAULT, "VMAware: settings_begin must align with the transition point.");
+    static_assert(settings_end == enum_end, "VMAware: settings_end must align with the end of the flags.");
 
-    static_assert(static_cast<u8>(brand_enum::NULL_BRAND) > 0, "brand_enum must contain at least one element.");
-    static_assert(threshold_score > 0, "threshold_score must be a positive non-zero value.");
-    static_assert(high_threshold_score >= threshold_score, "high_threshold_score cannot be less than base threshold.");
-    static_assert(MAX_CUSTOM_TECHNIQUES > 0, "MAX_CUSTOM_TECHNIQUES must allow storage for at least one routine.");
-    static_assert(WINDOWS_START < WINDOWS_END, "WINDOWS range bounds are logically inverted.");
-    static_assert(LINUX_START < LINUX_END, "LINUX range bounds are logically inverted.");
-    static_assert(MACOS_START < MACOS_END, "MACOS range bounds are logically inverted.");
+    static_assert(static_cast<u8>(brand_enum::NULL_BRAND) > 0, "VMAware: brand_enum must contain at least one element.");
+    static_assert(threshold_score > 0, "VMAware: threshold_score must be a positive non-zero value.");
+    static_assert(high_threshold_score >= threshold_score, "VMAware: high_threshold_score cannot be less than base threshold.");
+    static_assert(MAX_CUSTOM_TECHNIQUES > 0, "VMAware: MAX_CUSTOM_TECHNIQUES must allow storage for at least one routine.");
+    static_assert(WINDOWS_START < WINDOWS_END, "VMAware: WINDOWS range bounds are logically inverted.");
+    static_assert(LINUX_START < LINUX_END, "VMAware: LINUX range bounds are logically inverted.");
+    static_assert(MACOS_START < MACOS_END, "VMAware: MACOS range bounds are logically inverted.");
 
-    static_assert(version_minor < 100, "version_minor must be < 100 to fit in version_code");
-    static_assert(version_patch < 100, "version_patch must be < 100 to fit in version_code");
-    static_assert(version != nullptr && version[0] != '\0', "version string cannot be empty");
-    static_assert(version[0] >= '0' && version[0] <= '9', "version string must start with a digit (use '2.8.2', do not include 'v')");
-    static_assert(version_major >= 10 || version[0] == static_cast<char>('0' + version_major), "Mismatch: the first character of version string does not match version_major");
+    static_assert(version_minor < 100, "VMAware: version_minor must be < 100 to fit in version_code");
+    static_assert(version_patch < 100, "VMAware: version_patch must be < 100 to fit in version_code");
+    static_assert(version != nullptr && version[0] != '\0', "VMAware: version string cannot be empty");
+    static_assert(version[0] >= '0' && version[0] <= '9', "VMAware: version string must start with a digit (use '2.8.2', do not include 'v')");
+    static_assert(version_major >= 10 || version[0] == static_cast<char>('0' + version_major), "VMAware: The first character of version string does not match version_major");
 
     #define VMAWARE_TECHNIQUE [[nodiscard]] static vmaware_technique
 
@@ -1418,7 +1429,7 @@ public:
 
     template <std::size_t N>
     static inline void str_copy(char(&dest)[N], const char* VMAWARE_RESTRICT src) noexcept {
-        static_assert(N > 0, "Destination buffer must have non-zero size");
+        static_assert(N > 0, "VMAware: Destination buffer must have non-zero size");
 
         if (!src) {
             dest[0] = '\0';
@@ -1471,8 +1482,8 @@ public:
             struct lfence_tag {};
             struct mfence_tag {};
 
-            VMAWARE_SERIALIZE static VMAWARE_FORCE_INLINE void emit_barrier(serialize_insn_tag) noexcept {
-                _serialize();
+            static VMAWARE_FORCE_INLINE void emit_barrier(serialize_insn_tag) noexcept {
+                engine::cpu_serialize_insn();
             }
 
             static VMAWARE_FORCE_INLINE void emit_barrier(lfence_tag) noexcept {
@@ -2166,7 +2177,15 @@ public:
         };
 
         struct engine {
-            VMAWARE_SERIALIZE static VMAWARE_FORCE_INLINE void warmup_cpu(const timer::config::serialize_mode mode) noexcept {
+            static VMAWARE_FORCE_INLINE void cpu_serialize_insn() noexcept {
+            #if (VMAWARE_GCC || VMAWARE_CLANG)
+                __asm__ __volatile__(".byte 0x0f, 0x01, 0xe8" ::: "memory");
+            #else
+                _serialize();
+            #endif
+            }
+
+            static void warmup_cpu(const timer::config::serialize_mode mode) noexcept {
                 /* Signal Intel Speed Shift/AMD CPPC to force maximum non-AVX Turbo/P-state frequency transition */
                 u64 val = 0x5a5a5a5a5a5a5a5aULL;
                 for (u32 i = 0; i < 2000000; ++i) {
@@ -2178,7 +2197,7 @@ public:
                 /* Warm up the decoded i-cache (DSB), BTB, and microcode sequencer */
                 if (mode == timer::config::serialize_mode::serialize_insn) {
                     for (int i = 0; i < 5000; ++i) {
-                        _serialize();
+                        cpu_serialize_insn();
                         std::atomic_signal_fence(std::memory_order_seq_cst);
                     }
                 }
@@ -5147,8 +5166,8 @@ public:
             SetThreadPriorityBoost(current_thread, TRUE); /* Disable dynamic thread priority adjustments by Windows, not turbo boosts by the hardware itself */
 
             static timer::cache_state state;
-            static_assert(alignof(timer::cache_state) >= 64, "timer::cache_state must be aligned to 64 bytes to prevent cache-line thrashing (false sharing).");
-            static_assert(std::is_standard_layout<timer::cache_state>::value, "timer::cache_state must be standard layout for predictable memory offsets.");
+            static_assert(alignof(timer::cache_state) >= 64, "VMAware: timer::cache_state must be aligned to 64 bytes to prevent cache-line thrashing (false sharing).");
+            static_assert(std::is_standard_layout<timer::cache_state>::value, "VMAware: timer::cache_state must be standard layout for predictable memory offsets.");
 
             state.counter = 0;
             state.start_test.store(false, std::memory_order_relaxed);
@@ -5464,6 +5483,10 @@ public:
 
                 if (exception_ratio >= 2.5) {
                     vma_debug("TIMER: Detected #DB interception latency OR L0 hypervisor disabling #DB while running Hyper-V");
+                    hypervisor_detected = true;
+                }
+                else if (best_db_l >= 100000 || best_api_l >= 100000) { /* If latency is abnormally high, it means a hypervisor was actively intercepting */
+                    vma_debug("TIMER: Detected high hypervisor contention when measuring exception latency");
                     hypervisor_detected = true;
                 }
             }
@@ -6604,6 +6627,163 @@ public:
 
         return false;
     }
+
+
+    /**
+     * @brief Check for KVM x86 emulator #UD on EVEX (0x62) MMIO access
+     * @category Linux, x86_64
+     * @author @virtfunc (https://github.com/virtfunc)
+     * @implements VM::MMIO
+     */
+    VMAWARE_TECHNIQUE mmio() {
+    #if (VMAWARE_X86_64)
+        /* Verify CPUID and OS XCR0 advertise AVX-512 EVEX + VL before issuing 0x62 instructions */
+        u32 eax = 0, ebx = 0, ecx = 0, edx = 0;
+        cpu::cpuid(eax, ebx, ecx, edx, cpu::leaf::basic_info);
+        if (eax < 7) {
+            return false; /* 7 = highest basic leaf we need, the extended feature flags leaf */
+        }
+
+        cpu::cpuid(eax, ebx, ecx, edx, cpu::leaf::features);
+        if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) {
+            return false; /* CPUID.1:ECX[27] OSXSAVE, [28] AVX */
+        }
+
+        u32 xlo = 0, xhi = 0;
+        __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        (void)xhi;
+        if ((xlo & 0xE6u) != 0xE6u) {
+            return false; /* XCR0: 0xE6 = SSE(1) | AVX(2) | opmask(5) | ZMM_Hi256(6) | Hi16_ZMM(7) */
+        }
+
+        cpu::cpuid(eax, ebx, ecx, edx, cpu::leaf::ext_features, 0u);
+        if ((ebx & ((1u << 16) | (1u << 31))) != ((1u << 16) | (1u << 31))) {
+            return false; /* CPUID.7:EBX[16] AVX512F, [31] AVX512VL */
+        }
+
+        /* Locate segment 0 ECAM physical base from ACPI MCFG */
+        std::ifstream mcfg("/sys/firmware/acpi/tables/MCFG", std::ios::binary);
+        if (!mcfg.is_open()) {
+            return false;
+        }
+
+        std::vector<u8> tbl((std::istreambuf_iterator<char>(mcfg)), std::istreambuf_iterator<char>());
+        if (tbl.size() < 60 || std::memcmp(tbl.data(), "MCFG", 4) != 0) {
+            return false; /* 60 = 44 byte header + one 16 byte entry */
+        }
+
+        u32 sdt_len = 0;
+        std::memcpy(&sdt_len, tbl.data() + 4, sizeof(sdt_len));
+        if (sdt_len < 60 || static_cast<size_t>(sdt_len) > tbl.size()) {
+            return false;
+        }
+
+        u64 ecam_phys = 0;
+        /* 44 = 36 byte ACPI SDT header + 8 reserved bytes, 16 = base(8) + segment(2) + start bus(1) + end bus(1) + reserved(4) */
+        for (size_t off = 44; off + 16 <= static_cast<size_t>(sdt_len); off += 16) {
+            u16 seg = 0;
+            std::memcpy(&seg, tbl.data() + off + 8, sizeof(seg)); /* +8 = PCI segment group */
+            const u8 start_bus = tbl[off + 10];
+            const u8 end_bus = tbl[off + 11];
+            if (seg == 0 && start_bus <= end_bus) {
+                u64 base = 0;
+                std::memcpy(&base, tbl.data() + off, sizeof(base)); /* +0 = ECAM base address */
+                if (base != 0) {
+                    ecam_phys = base + (static_cast<u64>(start_bus) << 20);
+                    break;
+                }
+            }
+        }
+
+        if (ecam_phys < 0x100000ULL ||
+            (ecam_phys & 0xFFFULL) != 0ULL ||
+            ecam_phys > static_cast<u64>(std::numeric_limits<off_t>::max())) {
+            return false;
+        }
+
+        /* Map ECAM strictly read-only so access behavior matches hardware config space reads */
+        const int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+
+        constexpr size_t page_sz = 4096;
+        void* const va = mmap(nullptr, page_sz, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(ecam_phys)); /* 4096 = one page */
+        close(fd);
+        if (va == MAP_FAILED) {
+            return false;
+        }
+
+        /* Run probe under SIGILL/SIGSEGV/SIGBUS recovery; KVM emulates MMIO and #UDs on 0x62 */
+        auto run_probe = [](const void* addr, bool use_evex) noexcept -> int {
+            const volatile uintptr_t ptr_val = reinterpret_cast<uintptr_t>(addr);
+            const volatile bool evex_flag = use_evex;
+            static sigjmp_buf env{};
+            struct sigaction sa {}, old_ill{}, old_segv{}, old_bus{};
+
+            sa.sa_handler = [](int sig_num) { siglongjmp(env, sig_num != 0 ? sig_num : 1); };
+            sigemptyset(&sa.sa_mask);
+
+            if (sigaction(SIGILL, &sa, &old_ill) != 0) {
+                return -1;
+            }
+            if (sigaction(SIGSEGV, &sa, &old_segv) != 0) {
+                sigaction(SIGILL, &old_ill, nullptr);
+                return -1;
+            }
+            if (sigaction(SIGBUS, &sa, &old_bus) != 0) {
+                sigaction(SIGILL, &old_ill, nullptr);
+                sigaction(SIGSEGV, &old_segv, nullptr);
+                return -1;
+            }
+
+            const int sig = sigsetjmp(env, 1);
+            if (sig == 0) {
+                const void* const p = reinterpret_cast<const void*>(ptr_val);
+                if (evex_flag) {
+                    __asm__ __volatile__(
+                        /* 62 F1 7E 08 6F 00 = vmovdqu32 (%rax), %xmm0 */
+                        ".byte 0x62, 0xf1, 0x7e, 0x08, 0x6f, 0x00"
+                        : : "a"(p) : "xmm0", "memory"
+                    );
+                }
+                else {
+                    u32 tmp = 0;
+                    __asm__ __volatile__(
+                        "movl (%1), %0"
+                        : "=r"(tmp) : "r"(p) : "memory"
+                    );
+                    VMAWARE_UNUSED(tmp);
+                }
+            }
+
+            sigaction(SIGILL, &old_ill, nullptr);
+            sigaction(SIGSEGV, &old_segv, nullptr);
+            sigaction(SIGBUS, &old_bus, nullptr);
+            return sig;
+        };
+
+        /* 
+         * 1. Confirm EVEX 0x62 executes cleanly on normal RAM
+         * 2. Confirm a standard 32-bit scalar ECAM read succeeds without faulting
+         * 3. Probe EVEX 0x62 on the exact same ECAM page 
+         */
+        alignas(16) static constexpr u8 ram[16]{};
+        const int ram_sig = run_probe(ram, true);
+        const int scalar_sig = (ram_sig == 0) ? run_probe(va, false) : -1;
+        const int mmio_sig = (scalar_sig == 0) ? run_probe(va, true) : 0;
+
+        munmap(va, page_sz);
+
+        if (mmio_sig == SIGILL) {
+            vma_debug("MMIO: #UD (SIGILL) on EVEX ECAM read");
+            return core::add(brand_enum::KVM);
+        }
+        return false;
+    #else
+        return false;
+    #endif
+    }
 #endif
 
 #if (VMAWARE_MSVC)
@@ -7008,8 +7188,8 @@ public:
             "Parallels Software", "Parallels(R)",
             "innotek",            "Oracle",   "VirtualBox", "vbox", "VBOX",
             "VMware, Inc.",       "VMware",   "VMWARE",     "VMW0003",
-            "QEMU",               "pc-q35",   "Q35 +",      
-            "ovmf",               "edk ii unknown", "WAET", "S3 Corp.", "VS2005R2",
+            "QEMU",               "pc-q35",   "Q35 +",
+            "OVMF",               "EDK II", "WAET", "S3 Corp.", "VS2005R2",
             "BXPC",               "Xen"
         } };
 
@@ -7017,7 +7197,7 @@ public:
             brand_enum::PARALLELS,  brand_enum::PARALLELS,
             brand_enum::VBOX,       brand_enum::VBOX,       brand_enum::VBOX,       brand_enum::VBOX,       brand_enum::VBOX,
             brand_enum::VMWARE,     brand_enum::VMWARE,     brand_enum::VMWARE,     brand_enum::VMWARE,
-            brand_enum::QEMU,       brand_enum::QEMU,       brand_enum::QEMU,       
+            brand_enum::QEMU,       brand_enum::QEMU,       brand_enum::QEMU,
             brand_enum::NULL_BRAND, brand_enum::NULL_BRAND, brand_enum::NULL_BRAND, brand_enum::NULL_BRAND, brand_enum::NULL_BRAND,
             brand_enum::BOCHS,      brand_enum::XEN
         } };
@@ -7030,13 +7210,14 @@ public:
             }
         };
 
-        static_assert(targets.size() == brands_map.size(), "FIRMWARE: 'targets' and 'brands_map' must have the same size.");
-        static_assert(array_validator::verify_no_nulls(targets, 0), "FIRMWARE: 'targets' array contains NULLs.");
-        static_assert(targets.size() == brands_map.size(), "FIRMWARE: The target string array size must match the brands mapping array size.");
+        static_assert(targets.size() == brands_map.size(), "VMAware: 'targets' and 'brands_map' must have the same size.");
+        static_assert(array_validator::verify_no_nulls(targets, 0), "VMAware: 'targets' array contains NULLs.");
+        static_assert(targets.size() == brands_map.size(), "VMAware: The target string array size must match the brands mapping array size.");
 
         /* Track cross-table validation parameters sequentially across buffers */
         bool dsdt_scanned = false;
         char dsdt_oem_id[7] = { 0 };
+        bool saw_bochs_acpi_oem = false;
 
         auto scan_buffer = [&](const u8* buffer, const size_t buffer_len, const bool is_acpi) noexcept -> bool {
             auto find_pattern = [&](const char* pattern, size_t pattern_len) noexcept -> bool {
@@ -7068,6 +7249,36 @@ public:
                 return false;
             };
 
+            /*
+             * Decodes ACPI AML PkgLength at pos
+             * Sets pkg_total_len (total bytes including the PkgLength field itself) and hdr_len (1..4)
+             */
+            auto decode_pkg_length = [&](const size_t pos, size_t& pkg_total_len, size_t& hdr_len) noexcept -> bool {
+                if (pos >= buffer_len) {
+                    return false;
+                }
+                const u8 lead = buffer[pos];
+                const size_t byte_count = (lead >> 6) & 0x03u;
+                hdr_len = 1 + byte_count;
+                if (hdr_len > buffer_len - pos) {
+                    return false;
+                }
+                if (byte_count == 0) {
+                    pkg_total_len = lead & 0x3Fu;
+                }
+                else {
+                    if ((lead & 0x30u) != 0) { /* According to ACPI spec.. bits 5..4 must be 0 when byte_count > 0 */
+                        return false;
+                    }
+                    size_t val = lead & 0x0Fu;
+                    for (size_t i = 0; i < byte_count; ++i) {
+                        val |= static_cast<size_t>(buffer[pos + 1 + i]) << (4u + 8u * i);
+                    }
+                    pkg_total_len = val;
+                }
+                return pkg_total_len >= hdr_len && pkg_total_len <= (buffer_len - pos);
+            };
+
             if (!buffer) {
                 return false;
             }
@@ -7086,6 +7297,13 @@ public:
                     dsdt_oem_id[6] = '\0';
                 }
 
+                /* Record Bochs-lineage OEM identifiers without short-circuiting QEMU tables */
+                if (std::memcmp(header.oem_id, "BOCHS ", 6) == 0 ||
+                    std::memcmp(header.oem_table_id, "BXPC", 4) == 0 ||
+                    std::memcmp(header.asl_compiler_id, "BXPC", 4) == 0) {
+                    saw_bochs_acpi_oem = true;
+                }
+
                 const bool is_aml_table = (std::memcmp(header.signature, "DSDT", 4) == 0) || (std::memcmp(header.signature, "SSDT", 4) == 0);
 
                 /* 1) AML Bytecode inspection */
@@ -7100,24 +7318,55 @@ public:
                         return core::add(brand_enum::QEMU);
                     }
 
-                #if (VMAWARE_WINDOWS)
-                    if (find_pattern("DBUG", 4) && find_pattern("DBGB", 4)) {
-                        const char* man = nullptr;
-                        const char* mod = nullptr;
-                        bool is_acer_aspire = false;
+                    /* Verify both Field(DBG_, ByteAcc, NoLock, Preserve) { DBGB, 8 } and Method(DBUG, 1, NotSerialized) */
+                    {
+                        bool has_dbg_field = false;
+                        bool has_dbug_method = false;
 
-                        if (util::get_manufacturer_and_model(&man, &mod)) {
-                            if (man && mod && string::find_ci(man, "Acer") && string::find_ci(mod, "Aspire")) {
-                                is_acer_aspire = true;
+                        for (size_t i = 0; i + 2 <= buffer_len; ++i) {
+                            /* FieldOp: ExtOpPrefix (0x5B), FieldOp (0x81) */
+                            if (!has_dbg_field && buffer[i] == 0x5B && buffer[i + 1] == 0x81) {
+                                size_t pkg_len = 0, hdr_len = 0;
+                                if (decode_pkg_length(i + 2, pkg_len, hdr_len)) {
+                                    const size_t field_end = i + 2 + pkg_len;
+                                    size_t p = i + 2 + hdr_len;
+                                    if (p < field_end && buffer[p] == 0x5C) { /* Optional RootChar '\' */
+                                        ++p;
+                                    }
+                                    /* "DBG_" + FieldFlags (0x00 = ByteAcc, NoLock, Preserve) + NamedField("DBGB", 8) */
+                                    if (p + 10 <= field_end &&
+                                        std::memcmp(buffer + p, "DBG_", 4) == 0 &&
+                                        buffer[p + 4] == 0x00 &&
+                                        std::memcmp(buffer + p + 5, "DBGB", 4) == 0 &&
+                                        buffer[p + 9] == 0x08) {
+                                        has_dbg_field = true;
+                                    }
+                                }
+                            }
+
+                            /* MethodOp: 0x14, PkgLength, [opt '\'], "DBUG", MethodFlags (0x01 = 1 arg, NotSerialized) */
+                            if (!has_dbug_method && buffer[i] == 0x14) {
+                                size_t pkg_len = 0, hdr_len = 0;
+                                if (decode_pkg_length(i + 1, pkg_len, hdr_len)) {
+                                    const size_t meth_end = i + 1 + pkg_len;
+                                    size_t p = i + 1 + hdr_len;
+                                    if (p < meth_end && buffer[p] == 0x5C) { /* Optional RootChar '\' */
+                                        ++p;
+                                    }
+                                    if (p + 5 <= meth_end &&
+                                        std::memcmp(buffer + p, "DBUG", 4) == 0 &&
+                                        buffer[p + 4] == 0x01) {
+                                        has_dbug_method = true;
+                                    }
+                                }
+                            }
+
+                            if (has_dbg_field && has_dbug_method) {
+                                vma_debug("FIRMWARE: Detected QEMU DBG_/DBGB Field and DBUG Method");
+                                return core::add(brand_enum::QEMU);
                             }
                         }
-
-                        if (!is_acer_aspire) {
-                            vma_debug("FIRMWARE: Detected QEMU DBUG method and DBGB field definitions");
-                            return core::add(brand_enum::QEMU);
-                        }
                     }
-                #endif
 
                     /* QEMU virtual DRAM Controller named "DRAC" with its corresponding System Board PNPID */
                     if (find_pattern("DRAC", 4) && find_pattern("PNP0C01", 7)) {
@@ -7125,41 +7374,47 @@ public:
                         return core::add(brand_enum::QEMU);
                     }
 
-                    /* QEMU System Management Interrupt Resources/Interface Reservation string or wildcard _UID and PNP0A06 device association */
-                    if (find_pattern("SMI resources", 13) || find_pattern("SMI interface", 13)) {
-                        vma_debug("FIRMWARE: Detected QEMU SMI Resources reservation string");
-                        return core::add(brand_enum::QEMU);
-                    }
-                    else {
-                        constexpr u8 pnp0a06_eisa[] = { 0x0C, 0x41, 0xD0, 0x0A, 0x06 }; /* EISAID("PNP0A06") */
-                        constexpr u8 uid_signature[] = { 0x08, 0x5F, 0x55, 0x49, 0x44 }; /* NameOp (0x08) + "_UID" */
+                    /* QEMU System Management Interrupt Resources Reservation string or wildcard _UID and PNP0A06 device association */
+                    for (size_t i = 0; i + 2 <= buffer_len; ++i) {
+                        if (buffer[i] != 0x5B || buffer[i + 1] != 0x82) {
+                            continue;
+                        }
 
-                        /* Simple search helper for pnp0a06_eisa sequence */
-                        auto find_eisa = [&]() noexcept -> const u8* {
-                            if (buffer_len < sizeof(pnp0a06_eisa)) return nullptr;
-                            for (size_t i = 0; i <= buffer_len - sizeof(pnp0a06_eisa); ++i) {
-                                if (std::memcmp(buffer + i, pnp0a06_eisa, sizeof(pnp0a06_eisa)) == 0) {
-                                    return buffer + i;
+                        size_t pkg_len = 0, hdr_len = 0;
+                        if (!decode_pkg_length(i + 2, pkg_len, hdr_len)) {
+                            continue;
+                        }
+
+                        const size_t dev_start = i + 2 + hdr_len;
+                        const size_t dev_end = i + 2 + pkg_len;
+                        if (dev_start >= dev_end) {
+                            continue;
+                        }
+
+                        constexpr u8 hid_eisa_pnp0a06[] = { 0x08, 0x5F, 0x48, 0x49, 0x44, 0x0C, 0x41, 0xD0, 0x0A, 0x06 };
+                        constexpr u8 hid_str_pnp0a06[] = { 0x08, 0x5F, 0x48, 0x49, 0x44, 0x0D, 'P', 'N', 'P', '0', 'A', '0', '6', 0x00 };
+                        constexpr u8 uid_smi_prefix[] = { 0x08, 0x5F, 0x55, 0x49, 0x44, 0x0D, 'S', 'M', 'I' };
+
+                        bool has_pnp0a06_hid = false;
+                        bool has_smi_uid = false;
+
+                        for (size_t p = dev_start; p < dev_end; ++p) {
+                            const size_t rem = dev_end - p;
+                            if (!has_pnp0a06_hid) {
+                                if ((rem >= sizeof(hid_eisa_pnp0a06) &&
+                                    std::memcmp(buffer + p, hid_eisa_pnp0a06, sizeof(hid_eisa_pnp0a06)) == 0) ||
+                                    (rem >= sizeof(hid_str_pnp0a06) &&
+                                        std::memcmp(buffer + p, hid_str_pnp0a06, sizeof(hid_str_pnp0a06)) == 0)) {
+                                    has_pnp0a06_hid = true;
                                 }
                             }
-                            return nullptr;
-                        };
-
-                        const u8* pnp_ptr = find_eisa();
-                        if (pnp_ptr) {
-                            const size_t pnp_offset = static_cast<size_t>(pnp_ptr - buffer);
-                            /* Search for the _UID name declaration within a 128-byte scope surrounding the HID */
-                            const size_t search_start = pnp_offset >= 64 ? pnp_offset - 64 : 0;
-                            const size_t search_end = (buffer_len - pnp_offset >= 64) ? pnp_offset + 64 : buffer_len;
-
-                            for (size_t i = search_start; search_end >= 8 && i <= search_end - 8; ++i) {
-                                if (std::memcmp(buffer + i, uid_signature, sizeof(uid_signature)) == 0) {
-                                    /* Check if the _UID value is a string (represented by 0x0D StringPrefix in AML) starting with "SM" */
-                                    if (buffer[i + 5] == 0x0D && buffer[i + 6] == 'S' && buffer[i + 7] == 'M') {
-                                        vma_debug("FIRMWARE: Detected QEMU generic device containing SMI string unique identifier");
-                                        return core::add(brand_enum::QEMU);
-                                    }
-                                }
+                            if (!has_smi_uid && rem >= sizeof(uid_smi_prefix) &&
+                                std::memcmp(buffer + p, uid_smi_prefix, sizeof(uid_smi_prefix)) == 0) {
+                                has_smi_uid = true;
+                            }
+                            if (has_pnp0a06_hid && has_smi_uid) {
+                                vma_debug("FIRMWARE: Detected QEMU PNP0A06 device with SMI _UID inside Device boundary");
+                                return core::add(brand_enum::QEMU);
                             }
                         }
                     }
@@ -7178,26 +7433,40 @@ public:
                     {
                         auto get_package_size = [&](const char* name) noexcept -> u8 {
                             if (!name) return 0;
-                            const u8* name_ptr = static_cast<const u8*>(std::memchr(buffer, name[0], buffer_len));
-                            while (name_ptr) {
+                            const u8* search = buffer;
+                            size_t rem = buffer_len;
+
+                            while (rem >= 6) {
+                                const void* hit = std::memchr(search, static_cast<u8>(name[0]), rem);
+                                if (!hit) {
+                                    return 0;
+                                }
+                                const u8* name_ptr = static_cast<const u8*>(hit);
                                 const size_t offset = static_cast<size_t>(name_ptr - buffer);
-                                if (buffer_len >= offset && buffer_len - offset >= 10 && std::memcmp(name_ptr, name, 4) == 0) {
-                                    /* Confirm it represents NameOp (0x08) and PackageOp (0x12) */
-                                    if (offset >= 1 && *(name_ptr - 1) == 0x08 && name_ptr[4] == 0x12) {
-                                        /* Scan a small window following the PackageOp for a realistic element count (32 to 255) */
-                                        for (size_t k = 5; k < 12 && buffer_len - offset > k; ++k) {
-                                            if (name_ptr[k] >= 32 && name_ptr[k] <= 255) {
-                                                return name_ptr[k];
+
+                                /* Confirm it represents NameOp (0x08), NameSeg, PackageOp (0x12), PkgLength, NumElements */
+                                if (offset >= 1 && buffer_len - offset >= 7 &&
+                                    buffer[offset - 1] == 0x08 &&
+                                    std::memcmp(name_ptr, name, 4) == 0 &&
+                                    name_ptr[4] == 0x12) {
+
+                                    size_t pkg_len = 0, hdr_len = 0;
+                                    const size_t pkg_len_pos = offset + 5;
+                                    if (decode_pkg_length(pkg_len_pos, pkg_len, hdr_len)) {
+                                        const size_t num_elem_pos = pkg_len_pos + hdr_len;
+                                        const size_t pkg_end = pkg_len_pos + pkg_len;
+                                        if (num_elem_pos < pkg_end) {
+                                            const u8 num_elements = buffer[num_elem_pos];
+                                            if (num_elements >= 32) {
+                                                return num_elements;
                                             }
                                         }
                                     }
                                 }
-                                if (buffer_len > offset + 1) {
-                                    name_ptr = static_cast<const u8*>(std::memchr(name_ptr + 1, name[0], buffer_len - (offset + 1)));
-                                }
-                                else {
-                                    name_ptr = nullptr;
-                                }
+
+                                const size_t next_off = offset + 1;
+                                search = buffer + next_off;
+                                rem = buffer_len - next_off;
                             }
                             return 0;
                         };
@@ -7239,19 +7508,12 @@ public:
                         return core::add(brand_enum::QEMU);
                     }
 
-                    /* Motherboard resources mapped via PNP0A06 generic container on designated "GPER" virtual device */
-                    if (find_pattern("GPER", 4) || find_pattern("PHPR", 4)) {
+                    /* Motherboard resources mapped via PNP0A06 generic container on designated "GPE0" or "PHPR" virtual device */
+                    if (find_pattern("GPE0", 4) || find_pattern("PHPR", 4)) {
                         if (find_pattern("PNP0A06", 7)) {
-                            vma_debug("FIRMWARE: Detected QEMU resource reservation container (GPER/PHPR)");
+                            vma_debug("FIRMWARE: Detected QEMU resource reservation container (GPE0/PHPR)");
                             return core::add(brand_enum::QEMU);
                         }
-                    }
-
-                    /* QEMU dummy SATA controller named D0FA on Device 31, Function 2 */
-                    constexpr u8 sata_addr_dummy[] = { 0x08, 0x5F, 0x41, 0x44, 0x52, 0x0C, 0x02, 0x00, 0x1F, 0x00 };
-                    if (find_pattern("D0FA", 4) && find_pattern(reinterpret_cast<const char*>(sata_addr_dummy), sizeof(sata_addr_dummy))) {
-                        vma_debug("FIRMWARE: Detected QEMU dummy SATA controller named D0FA on Device 31, Function 2");
-                        return core::add(brand_enum::QEMU);
                     }
 
                     /* Interrupt query helpers */
@@ -7273,7 +7535,7 @@ public:
                         /* NameOp (0x08), '_', 'S', '5', '_', PackageOp (0x12), PkgLength (0x06), NumElements (0x04), Zero, Zero, Zero, Zero */
                         auto match_zeroed_s5 = [&]() noexcept -> bool {
                             if (std::memcmp(header.oem_id, "BOCHS ", 6) == 0) {
-                                return false;
+                                return true;
                             }
 
                             size_t i = 0;
@@ -7346,25 +7608,41 @@ public:
                     }
 
                     /* GPE Scope containing Name(_HID, "ACPI0006") directly */
-                    if (find_pattern("_GPE", 4) && find_pattern("ACPI0006", 8)) {
-                        /* ScopeOp (0x10), PkgLength, '_', 'G', 'P', 'E', '_', NameOp (0x08), '_', 'H', 'I', 'D', StringPrefix (0x0D), "ACPI0006" */
-                        constexpr u8 gpe_acpi0006[] = {
-                            0x10, 0x12, 0x5C, 0x2E, 0x5F, 0x47, 0x50, 0x45, 0x08, 0x5F, 0x48, 0x49, 0x44, 0x0D, 'A', 'C', 'P', 'I', '0', '0', '0', '6'
+                    {
+                        /* NameOp (0x08), '_', 'H', 'I', 'D', StringPrefix (0x0D), "ACPI0006\0" */
+                        constexpr u8 hid_acpi0006[] = {
+                            0x08, 0x5F, 0x48, 0x49, 0x44, 0x0D,
+                            'A', 'C', 'P', 'I', '0', '0', '0', '6', 0x00
                         };
-                        /* Wildcard scope container pattern */
-                        if (find_pattern(reinterpret_cast<const char*>(gpe_acpi0006 + 8), 14)) {
-                            vma_debug("FIRMWARE: Detected QEMU ACPI0006 declaration directly in GPE scope");
-                            return core::add(brand_enum::QEMU);
-                        }
-                    }
 
-                    /* Q35 MMCONFIG reservation device named MCFG with PNP0C01 */
-                    if (find_pattern("MCFG", 4) && find_pattern("PNP0C01", 7)) {
-                        /* DeviceOp (0x5B, 0x82), PkgLength, 'M', 'C', 'F', 'G', NameOp (0x08), '_', 'H', 'I', 'D' */
-                        constexpr u8 mcfg_dev[] = { 'M', 'C', 'F', 'G', 0x08, 0x5F, 0x48, 0x49, 0x44, 0x0D, 'P', 'N', 'P', '0', 'C', '0', '1' };
-                        if (find_pattern(reinterpret_cast<const char*>(mcfg_dev), sizeof(mcfg_dev))) {
-                            vma_debug("FIRMWARE: Detected QEMU Q35 MMCONFIG reservation device named MCFG");
-                            return core::add(brand_enum::QEMU);
+                        for (size_t i = 0; i < buffer_len; ++i) {
+                            if (buffer[i] != 0x10) { /* ScopeOp */
+                                continue;
+                            }
+
+                            size_t pkg_len = 0, hdr_len = 0;
+                            if (!decode_pkg_length(i + 1, pkg_len, hdr_len)) {
+                                continue;
+                            }
+
+                            const size_t scope_end = i + 1 + pkg_len;
+                            size_t p = i + 1 + hdr_len;
+
+                            /* Optional RootChar ('\') before "_GPE" */
+                            if (p < scope_end && buffer[p] == 0x5C) {
+                                ++p;
+                            }
+                            if (p + 4 > scope_end || std::memcmp(buffer + p, "_GPE", 4) != 0) {
+                                continue;
+                            }
+                            p += 4;
+
+                            /* Verify Name(_HID, "ACPI0006") is directly inside Scope(_GPE) */
+                            if (p + sizeof(hid_acpi0006) <= scope_end &&
+                                std::memcmp(buffer + p, hid_acpi0006, sizeof(hid_acpi0006)) == 0) {
+                                vma_debug("FIRMWARE: Detected QEMU ACPI0006 declaration in GPE scope");
+                                return core::add(brand_enum::QEMU);
+                            }
                         }
                     }
 
@@ -7457,17 +7735,10 @@ public:
                 }
 
                 if (find_pattern(pattern, pattern_len)) {
-                    /* Special handling for BOCHS: if BXPC is detected, check if "BOCHS" is present too */
+                    /* Defer Bochs attribution until all tables are scanned (on purpose) */
                     if (strcmp(pattern, "BXPC") == 0) {
-                        constexpr char bochs[] = "BOCHS";
-                        constexpr size_t bochs_len = sizeof(bochs) - 1;
-                        if (!find_pattern(bochs, bochs_len)) {
-                            vma_debug("FIRMWARE: BOCHS detected");
-                            return core::add(brand_enum::BOCHS);
-                        }
-                        else {
-                            continue;
-                        }
+                        saw_bochs_acpi_oem = true;
+                        continue;
                     }
 
                     vma_debug("FIRMWARE: Detected ", pattern);
@@ -7503,10 +7774,6 @@ public:
             if (is_acpi) {
                 /* 4) FADT structure limits validation */
                 if (std::memcmp(header.signature, "FACP", 4) == 0) {
-                    if (header.length > buffer_len) {
-                        vma_debug("FIRMWARE: declared header length larger than fetched length (declared ", header.length, ", fetched ", buffer_len, ")");
-                        return true;
-                    }
                     if (buffer_len < sizeof(fadt_table) || header.length < sizeof(fadt_table)) {
                         return false;
                     }
@@ -7533,40 +7800,6 @@ public:
                             break;
                         }
 
-                        /* Subtable type 0x0000 is DRHD(Hardware Unit Definition) */
-                        if (subtable_type == 0x0000 && subtable_len >= 16) {
-                            size_t scope_offset = offset + 16;
-                            const size_t scope_end = offset + subtable_len;
-
-                            while (scope_end >= 6 && scope_offset <= scope_end - 6) {
-                                const u8 scope_type = buffer[scope_offset];
-                                const u8 scope_len = buffer[scope_offset + 1];
-
-                                if (scope_len < 6 || scope_len > scope_end - scope_offset) {
-                                    break;
-                                }
-
-                                const u8 bus_num = buffer[scope_offset + 5];
-
-                                /* QEMU / KVM maps the virtual IOAPIC to Bus 0xFF */
-                                if (scope_type == 0x03 && bus_num == 0xFF) {
-                                    vma_debug("FIRMWARE: DMAR IOAPIC mapped to invalid bus 0xFF (QEMU signature)");
-                                    return core::add(brand_enum::QEMU);
-                                }
-
-                                /* Declaring Device 2 as a PCI Bridge(Type 02) is a topology conflict on Intel which reserves this for IGD */
-                                if (scope_type == 0x02 && scope_len >= 8 && bus_num == 0x00) { /* PCI Bridge Device */
-                                    const u8 dev_num = buffer[scope_offset + 6];
-                                    const u8 func_num = buffer[scope_offset + 7];
-                                    if (dev_num == 0x02 && func_num == 0x00) {
-                                        vma_debug("FIRMWARE: DMAR PCI Bridge on invalid Device 0x02 (QEMU root port signature)");
-                                        return core::add(brand_enum::QEMU);
-                                    }
-                                }
-
-                                scope_offset += scope_len;
-                            }
-                        }
                         offset += subtable_len;
                     }
                 }
@@ -7877,6 +8110,11 @@ public:
             }
         }
     #endif
+
+        if (saw_bochs_acpi_oem) {
+            vma_debug("FIRMWARE: BOCHS detected");
+            return core::add(brand_enum::BOCHS);
+        }
 
         return false;
     }
@@ -9544,7 +9782,7 @@ public:
             BYTE Data[1];
         };
 
-        static_assert(offsetof(KEY_VALUE_PARTIAL_INFORMATION_LOCAL, Data) == 12, "Offset of Data member in KEY_VALUE_PARTIAL_INFORMATION_LOCAL must be exactly 12 bytes.");
+        static_assert(offsetof(KEY_VALUE_PARTIAL_INFORMATION_LOCAL, Data) == 12, "VMAware: Offset of Data member in KEY_VALUE_PARTIAL_INFORMATION_LOCAL must be exactly 12 bytes.");
 
         constexpr size_t header_size = offsetof(KEY_VALUE_PARTIAL_INFORMATION_LOCAL, Data);
         if (result_length <= header_size || result_length > sizeof(buffer)) {
@@ -10993,8 +11231,6 @@ public:
         };
 
         const bool is_amd = cpu::is_amd();
-        const HANDLE current_thread = reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(-2));
-
         const HMODULE ntdll = memory::get_module(true);
         if (!ntdll) {
             return false;
@@ -11038,105 +11274,8 @@ public:
             return (((vmcall_result >> 24) & 0xFF) == 0xCE);
         };
 
-        /*
-         * Verifies if the hypervisor correctly increments guest RIP when emulating ICEBP (0xF1)
-         */
-        auto try_icebp = [&]() noexcept -> bool {
-            alignas(16) CONTEXT ctx = {};
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-
-            if (!NT_SUCCESS(nt_get_context_thread(current_thread, &ctx))) {
-                return false;
-            }
-
-            /* Save old debug register configuration */
-            const auto old_dr0 = ctx.Dr0;
-            const auto old_dr1 = ctx.Dr1;
-            const auto old_dr2 = ctx.Dr2;
-            const auto old_dr3 = ctx.Dr3;
-            const auto old_dr6 = ctx.Dr6;
-            const auto old_dr7 = ctx.Dr7;
-
-            /* Clean all debug registers to ensure pure trap-class behavior */
-            ctx.Dr0 = 0;
-            ctx.Dr1 = 0;
-            ctx.Dr2 = 0;
-            ctx.Dr3 = 0;
-            ctx.Dr6 = 0;
-            ctx.Dr7 = 0;
-
-            if (!NT_SUCCESS(nt_set_context_thread(current_thread, &ctx))) {
-                return false;
-            }
-
-            bool rip_failed = false;
-            bool step_triggered = false;
-            const uintptr_t stub_base = reinterpret_cast<uintptr_t>(dbvm_icebp_stub);
-
-            struct exception_handler {
-                static VMAWARE_NOINLINE LONG execute(
-                    const EXCEPTION_POINTERS* ep,
-                    DWORD exception_code,
-                    bool* rip_failed_out,
-                    bool* step_triggered_out,
-                    uintptr_t stub_base_addr
-                ) noexcept {
-                    if (exception_code != EXCEPTION_SINGLE_STEP) {
-                        return EXCEPTION_CONTINUE_SEARCH;
-                    }
-
-                    if (ep && ep->ContextRecord) {
-                        *step_triggered_out = true;
-                        const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
-
-                        if (exception_rip == stub_base_addr) {
-                            *rip_failed_out = true;
-                        }
-                    }
-
-                    return EXCEPTION_EXECUTE_HANDLER;
-                }
-            };
-
-            __try {
-                memory::execute(dbvm_icebp_stub);
-            }
-            __except (exception_handler::execute(
-                GetExceptionInformation(),
-                GetExceptionCode(),
-                &rip_failed,
-                &step_triggered,
-                stub_base
-            )) { /* Execution resumes here upon single-step trap */ }
-
-            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            ctx.Dr0 = old_dr0;
-            ctx.Dr1 = old_dr1;
-            ctx.Dr2 = old_dr2;
-            ctx.Dr3 = old_dr3;
-            ctx.Dr6 = old_dr6;
-            ctx.Dr7 = old_dr7;
-            nt_set_context_thread(current_thread, &ctx);
-
-            if (!step_triggered) {
-                vma_debug("DBVM: ICEBP exception didn't trigger #DB");
-                return true; /* Hypervisor swallowed the trap entirely */
-            }
-
-            if (rip_failed) {
-                vma_debug("DBVM: ICEBP failed to advance guest RIP");
-                return true;
-            }
-
-            return false;
-        };
-
         if (try_keys()) {
             return core::add(brand_enum::DBVM);
-        }
-
-        if (try_icebp()) {
-            return true;
         }
 
         return false;
@@ -11777,78 +11916,33 @@ public:
             is_spoofed = true;
         }
 
-        /* Detect spoofed AVX state */
+        /* Detect spoofed / masked AVX2 state */
         constexpr u32 CPUID1_OSXSAVE = 1u << 27;
         constexpr u32 CPUID1_AVX = 1u << 28;
-
         constexpr u32 CPUID7_AVX2 = 1u << 5;
-        constexpr u32 CPUID7_AVX512F = 1u << 16;
-
-        constexpr u64 XCR0_AVX_MASK = 0x6u;   /* XMM + YMM */
-        constexpr u64 XCR0_AVX512_MASK = 0xE6u;  /* XMM + YMM + Opmask + ZMM_Hi256 + Hi16_ZMM */
+        constexpr u64 XCR0_AVX_MASK = 0x6u; /* XMM (bit 1) + YMM (bit 2) */
 
         const bool avx_adv = (c & CPUID1_AVX) != 0;
         const bool osxsave_adv = (c & CPUID1_OSXSAVE) != 0;
 
-        /*
-         * Due to this, it only triggers if a hypervisor has misconfigured its CPUID emulation
-         * (e.g., leaving AVX enabled in CPUID but disabling XSAVE or failing to emulate _xgetbv correctly)
-         */
         u32 a7 = 0, b7 = 0, c7 = 0, d7 = 0;
         if (max_leaf >= 7u) {
             cpu::cpuid(a7, b7, c7, d7, cpu::leaf::ext_features, 0u);
         }
 
         const bool avx2_adv = (b7 & CPUID7_AVX2) != 0;
-        const bool avx512_adv = (b7 & CPUID7_AVX512F) != 0;
 
-        /* Probe AVX */
-        struct avx_executor {
-        #if (VMAWARE_CLANG || VMAWARE_GCC)
-            __attribute__((__target__("avx")))
-        #endif
-            static bool check() {
-                __try {
-                    /* Since CPUID reports OSXSAVE as active, xgetbv is guaranteed to work */
-                    const u64 xcr0 = static_cast<u64>(_xgetbv(0));
-                    /*
-                     * If the OS has not enabled AVX state tracking in XCR0, AVX cannot execute
-                     * If a hypervisor misconfigures this, the xgetbv instruction itself will #UD here
-                     */
-                    if ((xcr0 & XCR0_AVX_MASK) != XCR0_AVX_MASK) {
-                        return false;
-                    }
-
-                    alignas(32) static constexpr std::array<float, 8> in0 = { { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f } };
-                    alignas(32) static constexpr std::array<float, 8> in1 = { { 16.0f, 15.0f, 14.0f, 13.0f, 12.0f, 11.0f, 10.0f, 9.0f } };
-                    alignas(32) float out[8] = {};
-
-                    const __m256 va = _mm256_loadu_ps(in0.data());
-                    const __m256 vb = _mm256_loadu_ps(in1.data());
-                    const __m256 vc = _mm256_add_ps(va, vb);
-                    _mm256_storeu_ps(out, vc);
-                    return out[0] != 17.0f;
-                }
-                __except (GetExceptionCode() == EXCEPTION_ILLEGAL_INSTRUCTION
-                    ? EXCEPTION_EXECUTE_HANDLER
-                    : EXCEPTION_CONTINUE_SEARCH)
-                {
-                    /*
-                     * CPUID says AVX is supported, OSXSAVE is enabled, and XCR0 has the AVX state bit
-                     * An illegal instruction exception here is architecturally impossible
-                     */
-                    vma_debug("CPU_HEURISTIC: Hypervisor detected hiding AVX capabilities");
-                    return true;
-                }
-            }
-        };
-
-        /* Probe AVX2 */
+        /*
+         * AVX2 shares the exact same XCR0 state as AVX1 (XMM + YMM = 0x6)
+         * If AVX1 is advertised, Windows enables XCR0 bits 1 and 2
+         * CPU then executes AVX2 instructions without consulting CPUID
+         * Therefore, if a hypervisor hides AVX2, AVX2 instructions still execute
+         */
         struct avx2_executor {
             #if (VMAWARE_CLANG || VMAWARE_GCC)
                 __attribute__((__target__("avx2")))
             #endif
-            static bool check() {
+                static bool check_integrity(const bool advertised) {
                 __try {
                     const u64 xcr0 = static_cast<u64>(_xgetbv(0));
                     if ((xcr0 & XCR0_AVX_MASK) != XCR0_AVX_MASK) {
@@ -11857,74 +11951,38 @@ public:
 
                     alignas(32) static constexpr std::array<u32, 8> in0 = { { 1, 2, 3, 4, 5, 6, 7, 8 } };
                     alignas(32) static constexpr std::array<u32, 8> in1 = { { 16, 15, 14, 13, 12, 11, 10, 9 } };
-                    alignas(32) std::array<u32, 8> out = {};
+                    alignas(32) std::array<u32, 8> avx2_out = {};
 
                     const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in0.data()));
                     const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in1.data()));
                     const __m256i vc = _mm256_add_epi32(va, vb);
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.data()), vc);
-                    return out[0] != 17u;
-                }
-                __except (GetExceptionCode() == EXCEPTION_ILLEGAL_INSTRUCTION
-                    ? EXCEPTION_EXECUTE_HANDLER
-                    : EXCEPTION_CONTINUE_SEARCH)
-                {
-                    vma_debug("CPU_HEURISTIC: Hypervisor detected hiding AVX2 capabilities");
-                    return true;
-                }
-            }
-        };
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(avx2_out.data()), vc);
 
-        /* Probe AVX512 */
-        struct avx512_executor {
-            #if (VMAWARE_CLANG || VMAWARE_GCC)
-                __attribute__((__target__("avx512f")))
-            #endif
-            static bool check() {
-                __try {
-                    const u64 xcr0 = static_cast<u64>(_xgetbv(0));
-
-                    /*
-                     * If the OS disabled AVX-512 state tracking (e.g. kernel flags or hybrid cores)
-                     * we return false. Running AVX-512 would legitimately #UD here
-                     */
-                    if ((xcr0 & XCR0_AVX512_MASK) != XCR0_AVX512_MASK) {
-                        return false;
+                    if (avx2_out[0] != 17u) {
+                        vma_debug("CPU_HEURISTIC: AVX2 arithmetic execution failed");
+                        return true;
                     }
 
-                    alignas(64) static constexpr std::array<u32, 16> in0 = { {
-                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-                    } };
-                    alignas(64) static constexpr std::array<u32, 16> in1 = { {
-                        16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1
-                    } };
-                    alignas(64) std::array<u32, 16> out = {};
-
-                    const __m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(in0.data()));
-                    const __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(in1.data()));
-                    const __m512i vc = _mm512_add_epi32(va, vb);
-                    _mm512_storeu_si512(reinterpret_cast<void*>(out.data()), vc);
-                    return out[0] != 17u;
+                    if (!advertised) {
+                        vma_debug("CPU_HEURISTIC: Hypervisor detected hiding AVX2 capabilities");
+                        return true;
+                    }
                 }
                 __except (GetExceptionCode() == EXCEPTION_ILLEGAL_INSTRUCTION
                     ? EXCEPTION_EXECUTE_HANDLER
                     : EXCEPTION_CONTINUE_SEARCH)
                 {
-                    vma_debug("CPU_HEURISTIC: Hypervisor detected hiding AVX512 capabilities");
-                    return true;
+                    if (advertised) {
+                        vma_debug("CPU_HEURISTIC: Hypervisor reports AVX2, but it is not supported by host hardware");
+                        return true;
+                    }
                 }
+                return false;
             }
         };
 
-        if (!is_spoofed) {
-            /* If hardware doesn't advertise AVX or XSAVE is disabled by OS, we cannot test in user-mode */
-            if (avx_adv && osxsave_adv && avx_executor::check()) {
-                is_spoofed = true;
-            }
-            else if (avx2_adv && avx_adv && osxsave_adv && avx2_executor::check()) {
-                is_spoofed = true;
-            }
-            else if (avx512_adv && avx_adv && osxsave_adv && avx512_executor::check()) {
+        if (!is_spoofed && avx_adv && osxsave_adv) {
+            if (avx2_executor::check_integrity(avx2_adv)) {
                 is_spoofed = true;
             }
         }
@@ -11937,26 +11995,9 @@ public:
             return true;
         }
 
-        /* 2. Test if the CPU vendor is spoofed (for example, a CPU reports being AMD in CPUID, but it is Intel) */
-        /*
-            For this task, we want a instruction that:
-            1. It is vendor-only, meaning that other CPU vendors never implemented the same instruction on their microcode
-                -> Note: Even if an instruction is vendor-only, it may be treated as a NOP by other CPU vendors, we don't want this
-            2. Is compatible enough, meaning both old and new CPUs of this vendor have it
-            3. Is enabled by default, without needing BIOS/OS changes
-            4. Never switches to kernel-mode, so that is harder to intercept
-            5. Is not deprecated today
-            6. Its side-effects can be measured from CPL3 (user-mode)
-
-            On Intel, most options are unreliable:
-            SGX are deprecated and disabled by default, MPX is deprecated and treated as NOP even in AMD CPUs, AVX-512 is not found in all processors (and AMD integrated part of this set), etc
-            On AMD, 3dNow! could be an option, but since its being deprecated, CLZERO fits this criteria better
-
-            So for example, if the CPU reports being Intel, and succesfully runs CLZERO without a NOP, then it's not an Intel CPU.
-        */
-
+        /* 2. Test if the CPU vendor is spoofed (e.g., CPU reports AMD in CPUID, but host is Intel) */
     #if (VMAWARE_X86_64)
-        /* Mov rax, imm64 (10 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
+    /* Mov rax, imm64 (10 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
         u8 amd_bytes[] = {
             0x48, 0xB8,                 /* mov rax, imm64 */
             0x00, 0x00, 0x00, 0x00,     /* imm64 low bytes (placeholder) */
@@ -11966,7 +12007,7 @@ public:
             0xC3                        /* ret */
         };
     #else
-        /* Mov eax, imm32 (5 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
+    /* Mov eax, imm32 (5 bytes) + clzero (3 bytes) + mfence (3 bytes) + ret (1 byte) */
         u8 amd_bytes[] = {
             0xB8,                       /* mov eax, imm32 */
             0x00, 0x00, 0x00, 0x00,     /* imm32 (placeholder) */
@@ -11990,17 +12031,13 @@ public:
 
         if (!claimed_amd && !claimed_intel) {
             vma_debug("CPU_HEURISTIC: x86 CPU vendor was not recognized as either Intel or AMD");
-            return false; /* Zhaoxin? VIA/Centaur? */
+            return false;
         }
 
         bool proceed = true;
-        bool exception = false;
+        bool expected_exception = false;
+        bool clzero_cpuid_advertised = false;
 
-        /*
-         * A case where this check could false flag is when analyzing the AMD PRO A8-9600B CPU
-         * is based on the "Bristol Ridge" platform, which uses the Excavator microarchitecture (the 4th and final generation of the Bulldozer family)
-         * Excavator CPUs do not possess the CLZERO instruction
-         */
         if (claimed_amd) {
             const cpu::model_struct model = cpu::get_model();
             if (!model.is_ryzen) {
@@ -12008,35 +12045,37 @@ public:
                 proceed = false;
             }
 
-            /* Check CPUID Fn8000_0008 EBX[0] for architectural CLZERO feature advertisement */
+            /*
+             * The idea is to query  leaf Fn8000_0008 EBX[0] solely for capability masking verification
+             * We do NOT skip the test if bit 0 is cleared, because an Intel host
+             * spoofing Ryzen will naturally clear this bit
+             */
             u32 max_ext_leaf = 0, ext_b = 0, ext_c = 0, ext_d = 0;
             cpu::cpuid(max_ext_leaf, ext_b, ext_c, ext_d, 0x80000000u);
             if (max_ext_leaf >= 0x80000008u) {
                 u32 a8 = 0, b8 = 0, c8 = 0, d8 = 0;
                 cpu::cpuid(a8, b8, c8, d8, 0x80000008u);
-                if ((b8 & 1u) == 0) {
-                    vma_debug("CPU_HEURISTIC: Claimed AMD CPU does not report CLZERO support in CPUID");
-                    proceed = false;
-                }
-            }
-            else {
-                proceed = false;
+                clzero_cpuid_advertised = (b8 & 1u) != 0;
             }
         }
 
         if (claimed_intel || !claimed_amd) {
-            exception = true; /* Should generate an exception rather than be treated as a NOP, but we will check its side effects anyways */
+            expected_exception = true;
         }
 
         if (proceed) {
-            /* One cache line = 64 bytes */
             constexpr SIZE_T target_size = 64;
             const HMODULE ntdll = memory::get_module(true);
             if (!ntdll) {
                 return false;
             }
 
-            constexpr const char* function_names[] = { "NtAllocateVirtualMemory", "NtProtectVirtualMemory", "NtFlushInstructionCache", "NtFreeVirtualMemory" };
+            constexpr const char* function_names[] = {
+                "NtAllocateVirtualMemory",
+                "NtProtectVirtualMemory",
+                "NtFlushInstructionCache",
+                "NtFreeVirtualMemory"
+            };
             void* functions[ARRAYSIZE(function_names)] = {};
             memory::get_function(ntdll, function_names, functions, ARRAYSIZE(function_names));
 
@@ -12059,10 +12098,7 @@ public:
             PVOID base = nullptr;
             SIZE_T sz = target_size;
             NTSTATUS st2 = nt_allocate_virtual_memory(current_process, &base, 0, &sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (!NT_SUCCESS(st2) || base == nullptr) {
-                proceed = false;
-            }
-            else {
+            if (NT_SUCCESS(st2) || base != nullptr) {
                 amd_target_mem = base;
                 std::memset(amd_target_mem, 0xA5, target_size);
 
@@ -12088,7 +12124,6 @@ public:
                     exec_mem = exec_base;
                     std::memcpy(exec_mem, bytes, code_size);
 
-                    /* Change to RX */
                     ULONG old_protection = 0;
                     PVOID tmp_base = exec_mem;
                     SIZE_T tmp_sz = code_size;
@@ -12110,7 +12145,7 @@ public:
 
                         const u8 runner_rc = runner(reinterpret_cast<code_func>(exec_mem));
 
-                        /* Per the AMD APM, we need to order loads following CLZERO */
+                        /* Order loads following CLZERO */
                         _mm_mfence();
 
                         /* Check if the target buffer was written to zero by CLZERO */
@@ -12126,23 +12161,27 @@ public:
                             }
                         }
 
-                        if (runner_rc == 0 && exception) {
-                            /* Only treat as spoofed if the CLZERO execution actually zeroed the target memory */
+                        if (runner_rc == 0 && expected_exception) {
+                            /* Only treat as spoofed if CLZERO actually zeroed the target buffer */
                             if (memory_all_zero) {
-                                vma_debug("CPU_HEURISTIC: CPU reports being Intel, but VMAware detected a hypervisor running an AMD CPU in the host"); /* or another CPU vendor */
+                                vma_debug("CPU_HEURISTIC: CPU reports being Intel, but VMAware detected a hypervisor running an AMD CPU in the host");
                                 spoofed = true;
                             }
                             else {
                                 vma_debug("CPU_HEURISTIC: CLZERO returned without exception but target memory was NOT zeroed (NOP/emulated)");
                             }
                         }
-                        else if (runner_rc == 1 && !exception) {
-                            vma_debug("CPU_HEURISTIC: CPU reports being AMD, but VMAware detected a hypervisor running an Intel CPU in the host"); /* or another CPU vendor */
+                        else if (runner_rc == 1 && !expected_exception) {
+                            vma_debug("CPU_HEURISTIC: CPU reports being AMD Ryzen, but VMAware detected a hypervisor running an Intel CPU in the host");
                             spoofed = true;
                         }
-                        else if (runner_rc == 0 && !exception) {
+                        else if (runner_rc == 0 && !expected_exception) {
                             if (!memory_all_zero) {
                                 vma_debug("CPU_HEURISTIC: CPU reports being AMD, CLZERO executed but did NOT zero the target memory");
+                                spoofed = true;
+                            }
+                            else if (!clzero_cpuid_advertised) {
+                                vma_debug("CPU_HEURISTIC: Hypervisor detected hiding CLZERO capabilities on AMD host");
                                 spoofed = true;
                             }
                         }
@@ -12166,10 +12205,10 @@ public:
             return spoofed;
         }
 
-        /* So if the CPU is Intel, the motherboard should be Intel aswell (and same with AMD) */
+        /* 3. Check motherboard vendor vs CPU vendor */
         static constexpr u32 VID_INTEL = 0x8086;
-        static constexpr u32 VID_AMD_MICRO = 0x1022; /* AMD Core Motherboard / Chipset / Root Complex / PSP */
-        static constexpr u32 VID_AMD_ATI = 0x1002; /* AMD / ATI Graphics & legacy display controllers */
+        static constexpr u32 VID_AMD_MICRO = 0x1022;
+        static constexpr u32 VID_AMD_ATI = 0x1002;
 
         enum class motherboard_vendor { Unknown = 0, Intel = 1, AMD = 2 };
 
@@ -12243,8 +12282,6 @@ public:
 
             SetupDiDestroyDeviceInfoList(handle_dev_info);
 
-            /* Motherboard chipsets provide 10-40+ integrated PCI devices */
-            /* Add-in cards (like Intel Wi-Fi on AMD board, or AMD GPU on Intel board) should only provide like 1-3 devices */
             if (intel_hits >= 3 && intel_hits > amd_hits * 2) {
                 return motherboard_vendor::Intel;
             }
@@ -12525,8 +12562,8 @@ public:
                 /*
                  * KVM_X86_QUIRK_FIX_HYPERCALL_INSN attempts a 3-byte write over the faulting
                  * instruction itself, producing a write #PF (ExceptionInformation[0] == 1)
-                 * whose CR2 (ExceptionInformation[1]) falls within [ExceptionAddress, ExceptionAddress + 3).
-                 * Comparing against insn_addr also stays accurate under MSVC /INCREMENTAL ILT thunks.
+                 * whose CR2 (ExceptionInformation[1]) falls within [ExceptionAddress, ExceptionAddress + 3)
+                 * Comparing against insn_addr also stays accurate under MSVC /INCREMENTAL ILT thunks
                  */
                 const bool is_write_pf = (info.num_params >= 2) && (info.access_type == 1);
                 const bool fault_at_insn =
@@ -12678,8 +12715,8 @@ public:
             return false;
         }
 
-        static_assert(sizeof(iretq_frame) == 16, "iretq_frame size must be exactly 16 bytes for proper hardware exception processing.");
-        static_assert(std::is_standard_layout<iretq_frame>::value, "iretq_frame must follow standard layout rules.");
+        static_assert(sizeof(iretq_frame) == 16, "VMAware: iretq_frame size must be exactly 16 bytes for proper hardware exception processing.");
+        static_assert(std::is_standard_layout<iretq_frame>::value, "VMAware: iretq_frame must follow standard layout rules.");
 
         thread_local static bool hypervisor_detected = true;
         thread_local static u64 saved_rsp = 0;
@@ -12944,10 +12981,10 @@ public:
             };
         #pragma pack(pop)
 
-        static_assert(sizeof(VMAWARE_TBS_CONTEXT_PARAMS) == 4, "VMAWARE_TBS_CONTEXT_PARAMS must be exactly 4 bytes.");
-        static_assert(sizeof(VMAWARE_TBS_CONTEXT_PARAMS2) == 8, "VMAWARE_TBS_CONTEXT_PARAMS2 must be exactly 8 bytes.");
-        static_assert(sizeof(TCG_PCR_EVENT_HEADER) == 32, "TCG_PCR_EVENT_HEADER must be exactly 32 bytes.");
-        static_assert(sizeof(alg_size) == 4, "alg_size must be exactly 4 bytes.");
+        static_assert(sizeof(VMAWARE_TBS_CONTEXT_PARAMS) == 4, "VMAware: VMAWARE_TBS_CONTEXT_PARAMS must be exactly 4 bytes.");
+        static_assert(sizeof(VMAWARE_TBS_CONTEXT_PARAMS2) == 8, "VMAware: VMAWARE_TBS_CONTEXT_PARAMS2 must be exactly 8 bytes.");
+        static_assert(sizeof(TCG_PCR_EVENT_HEADER) == 32, "VMAware: TCG_PCR_EVENT_HEADER must be exactly 32 bytes.");
+        static_assert(sizeof(alg_size) == 4, "VMAware: alg_size must be exactly 4 bytes.");
 
         using tbsi_get_tcg_log_ex_fn = TBS_RESULT(__stdcall*)(UINT32, PBYTE, PUINT32);
         using tbsi_context_create_fn = TBS_RESULT(__stdcall*)(const void*, TBS_HCONTEXT*);
@@ -14118,7 +14155,7 @@ public:
      * @category Windows, Linux, Apple
      * @implements VM::EMULATION
      */
-    VMAWARE_TECHNIQUE emulation() noexcept {
+    VMAWARE_TECHNIQUE emulation() {
     #if (VMAWARE_X86)
         if (util::is_x86_process_on_arm()) {
             return false;
@@ -14450,6 +14487,7 @@ public:
             return true;
         }
 
+        /* 8. Checks if default system clock time advances at 64Hz */
         auto is_kuser_time_static = []() noexcept -> bool {
             constexpr std::uintptr_t interrupt_time_addr = 0x7FFE0008u; /* KUSER_SHARED_DATA.InterruptTime */
             constexpr int max_retries = 1024;
@@ -14489,6 +14527,272 @@ public:
         }
 
     #endif
+        return false;
+    }
+
+
+    /**
+     * @brief Check whether the ICEBP instruction is correctly handled
+     * @category Windows 
+     * @implements VM::ICEBP
+     */
+    VMAWARE_TECHNIQUE icebp() {
+        if (util::is_x86_process_on_arm()) {
+            return false;
+        }
+
+    #if (VMAWARE_X86_64)
+        const HMODULE ntdll = memory::get_module(true);
+        if (!ntdll) {
+            return false;
+        }
+
+        constexpr const char* function_names[] = {
+            "NtGetContextThread",
+            "NtSetContextThread"
+        };
+        void* functions[ARRAYSIZE(function_names)] = {};
+        memory::get_function(ntdll, function_names, functions, ARRAYSIZE(function_names));
+
+        using nt_get_context_thread_fn = NTSTATUS(__stdcall*)(HANDLE, PCONTEXT);
+        using nt_set_context_thread_fn = NTSTATUS(__stdcall*)(HANDLE, PCONTEXT);
+
+        nt_get_context_thread_fn nt_get_context_thread = reinterpret_cast<nt_get_context_thread_fn>(functions[0]);
+        nt_set_context_thread_fn nt_set_context_thread = reinterpret_cast<nt_set_context_thread_fn>(functions[1]);
+
+        if (!nt_get_context_thread || !nt_set_context_thread) {
+            return false;
+        }
+
+        const HANDLE current_thread = reinterpret_cast<HANDLE>(-2LL);
+
+        /* Probes proper fault/trap delivery and RIP advancement */
+        auto try_icebp = [&]() noexcept -> bool {
+            alignas(16) CONTEXT ctx = {};
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL;
+
+            if (!NT_SUCCESS(nt_get_context_thread(current_thread, &ctx))) {
+                return false;
+            }
+
+            if ((ctx.EFlags & 0x100U) != 0) {
+                return false;
+            }
+
+            /* Save old debug register stuff */
+            const auto old_dr0 = ctx.Dr0;
+            const auto old_dr1 = ctx.Dr1;
+            const auto old_dr2 = ctx.Dr2;
+            const auto old_dr3 = ctx.Dr3;
+            const auto old_dr6 = ctx.Dr6;
+            const auto old_dr7 = ctx.Dr7;
+
+            /* Clean all debug registers to ensure pure trap-class behavior */
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            ctx.Dr0 = 0;
+            ctx.Dr1 = 0;
+            ctx.Dr2 = 0;
+            ctx.Dr3 = 0;
+            ctx.Dr6 = 0;
+            ctx.Dr7 = 0;
+
+            if (!NT_SUCCESS(nt_set_context_thread(current_thread, &ctx))) {
+                return false;
+            }
+
+            bool rip_failed = false;
+            bool step_triggered = false;
+            bool invalid_fault = false;
+            const uintptr_t stub_base = reinterpret_cast<uintptr_t>(icebp_stub);
+
+            struct exception_handler {
+                static VMAWARE_NOINLINE LONG execute(
+                    const EXCEPTION_POINTERS* ep,
+                    DWORD exception_code,
+                    bool* rip_failed_out,
+                    bool* step_triggered_out,
+                    bool* invalid_fault_out,
+                    uintptr_t stub_base_addr
+                ) noexcept {
+                    if (exception_code == EXCEPTION_SINGLE_STEP) {
+                        if (ep && ep->ContextRecord) {
+                            *step_triggered_out = true;
+                            const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
+
+                            if (exception_rip != (stub_base_addr + 1)) {
+                                *rip_failed_out = true;
+                            }
+                        }
+
+                        return EXCEPTION_EXECUTE_HANDLER;
+                    }
+
+                    if (exception_code == EXCEPTION_ILLEGAL_INSTRUCTION || exception_code == EXCEPTION_PRIV_INSTRUCTION) {
+                        if (ep && ep->ContextRecord) {
+                            const uintptr_t exception_rip = static_cast<uintptr_t>(ep->ContextRecord->Rip);
+
+                            if (exception_rip == stub_base_addr) {
+                                *invalid_fault_out = true;
+                                return EXCEPTION_EXECUTE_HANDLER;
+                            }
+                        }
+                    }
+
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+            };
+
+            __try {
+                memory::execute(icebp_stub);
+            }
+            __except (exception_handler::execute(
+                GetExceptionInformation(),
+                GetExceptionCode(),
+                &rip_failed,
+                &step_triggered,
+                &invalid_fault,
+                stub_base
+            )) { /* Execution resumes here upon single-step trap */ }
+
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            ctx.Dr0 = old_dr0;
+            ctx.Dr1 = old_dr1;
+            ctx.Dr2 = old_dr2;
+            ctx.Dr3 = old_dr3;
+            ctx.Dr6 = old_dr6;
+            ctx.Dr7 = old_dr7;
+            nt_set_context_thread(current_thread, &ctx);
+
+            if (invalid_fault) {
+                vma_debug("ICEBP: raised #UD/#GP instead of #DB");
+                return true;
+            }
+
+            if (!step_triggered) {
+                vma_debug("ICEBP: exception didn't trigger #DB");
+                return true; /* Hypervisor swallowed the trap entirely */
+            }
+
+            if (rip_failed) {
+                vma_debug("ICEBP: failed to advance guest RIP");
+                return true;
+            }
+
+            return false;
+        };
+
+        /*
+         * - Under bare-metal silicon (and genuine Hyper-V hvax64), ICEBP natively suppresses/discards
+         *   the pending single-step trap. DR6.BS is guaranteed to be 0
+         * - Under AMD SVM, ICEBP is controlled by a dedicated intercept exit 0x88 which KVM enables.
+         *   When #DB interception (bit 1) is stripped in KVM, exit 0x88 still fires per the AMD APM
+         *   KVM's instruction emulator skips ICEBP, inspects RFLAGS.TF, and
+         *   synthesizes a single-step exception, erroneously setting DR6.BS (bit 14)
+         */
+        auto try_icebp_tf = [&]() noexcept -> bool {
+            alignas(16) CONTEXT ctx = {};
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS | CONTEXT_CONTROL;
+
+            if (!NT_SUCCESS(nt_get_context_thread(current_thread, &ctx))) {
+                return false;
+            }
+
+            if ((ctx.EFlags & 0x100U) != 0) {
+                return false;
+            }
+
+            /* Save old debug register configuration */
+            const auto old_dr0 = ctx.Dr0;
+            const auto old_dr1 = ctx.Dr1;
+            const auto old_dr2 = ctx.Dr2;
+            const auto old_dr3 = ctx.Dr3;
+            const auto old_dr6 = ctx.Dr6;
+            const auto old_dr7 = ctx.Dr7;
+
+            /* Clean all debug registers to ensure pure trap behavior */
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            ctx.Dr0 = 0;
+            ctx.Dr1 = 0;
+            ctx.Dr2 = 0;
+            ctx.Dr3 = 0;
+            ctx.Dr6 = 0;
+            ctx.Dr7 = 0;
+
+            if (!NT_SUCCESS(nt_set_context_thread(current_thread, &ctx))) {
+                return false;
+            }
+
+            bool bs_flagged = false;
+            bool step_triggered = false;
+
+            struct exception_handler_tf {
+                static VMAWARE_NOINLINE LONG execute(
+                    const EXCEPTION_POINTERS* ep,
+                    const DWORD exception_code,
+                    bool* bs_flagged_out,
+                    bool* step_triggered_out
+                ) noexcept {
+                    if (exception_code == EXCEPTION_SINGLE_STEP) {
+                        if (ep && ep->ContextRecord) {
+                            *step_triggered_out = true;
+
+                            /* DR6.BS is bit 14 (so 0x4000) */
+                            constexpr auto dr6_bs_mask = 0x4000ULL;
+                            if ((ep->ContextRecord->Dr6 & dr6_bs_mask) != 0) {
+                                *bs_flagged_out = true;
+                            }
+                        }
+
+                        return EXCEPTION_EXECUTE_HANDLER;
+                    }
+
+                    return EXCEPTION_CONTINUE_SEARCH;
+                }
+            };
+
+            __try {
+                memory::execute(icebp_tf_stub);
+            }
+            __except (exception_handler_tf::execute(
+                GetExceptionInformation(),
+                GetExceptionCode(),
+                &bs_flagged,
+                &step_triggered
+            )) { /* Execution resumes here upon single-step trap */
+            }
+
+            /* Restore original debug register state */
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            ctx.Dr0 = old_dr0;
+            ctx.Dr1 = old_dr1;
+            ctx.Dr2 = old_dr2;
+            ctx.Dr3 = old_dr3;
+            ctx.Dr6 = old_dr6;
+            ctx.Dr7 = old_dr7;
+            nt_set_context_thread(current_thread, &ctx);
+
+            if (!step_triggered) {
+                vma_debug("ICEBP: TF exception didn't trigger #DB");
+                return true; /* Hypervisor swallowed the trap entirely */
+            }
+
+            if (bs_flagged) {
+                vma_debug("ICEBP: single-step trap flag collision detected (DR6.BS set)");
+                return true;
+            }
+
+            return false;
+        };
+
+        if (try_icebp()) {
+            return true;
+        }
+
+        if (try_icebp_tf()) {
+            return true;
+        }
+    #endif
+
         return false;
     }
     /*
@@ -14995,6 +15299,7 @@ public:
             case TPM:                 return "TPM";
             case VCPU_SCHEDULING:     return "VCPU_SCHEDULING";
             case EMULATION:           return "EMULATION";
+            case ICEBP:               return "ICEBP";
 
             /* Linux and Windows */
             case SYSTEM_REGISTERS:    return "SYSTEM_REGISTERS";
@@ -15032,6 +15337,7 @@ public:
             case TEMPERATURE:         return "TEMPERATURE";
             case CGROUP:              return "CGROUP";
             case PROCESSES:           return "PROCESSES";
+            case MMIO:           return "MMIO";
 
             /* Linux and MacOS */
             case THREAD_COUNT:        return "THREAD_COUNT";
@@ -15323,99 +15629,101 @@ inline const std::array<VM::core::technique, VM::enum_size + 1>& VM::core::get_t
         std::array<technique, enum_size + 1> tbl{};
         const technique_entry entries[] = {
         #if (VMAWARE_WINDOWS)
-            { VM::TRAP,{ 150, VM::trap } },
-            { VM::KVM_INTERCEPTION,{ 150, VM::kvm_interception } },
-            { VM::SVM_EXCEPTIONS,{ 95, VM::svm_exceptions } },
-            { VM::MEASURED_BOOT,{ 150, VM::measured_boot } },
-            { VM::INTERRUPT_SHADOW,{ 150, VM::interrupt_shadow } },
-            { VM::EIP_OVERFLOW,{ 150, VM::eip_overflow } },
-            { VM::SINGLE_STEP,{ 100, VM::single_step } },
-            { VM::TPM,{ 45, VM::tpm } },
-            { VM::VCPU_SCHEDULING,{ 100, VM::vcpu_scheduling } },
-            { VM::NVRAM,{ 100, VM::nvram } },
-            { VM::CPU_HEURISTIC,{ 90, VM::cpu_heuristic } },
-            { VM::ACPI_SIGNATURE,{ 100, VM::acpi_signature } },
-            { VM::POWER_CAPABILITIES,{ 25, VM::power_capabilities } },
-            { VM::GPU_CAPABILITIES,{ 20, VM::gpu_capabilities } },
-            { VM::MSR,{ 100, VM::msr } },
-            { VM::VIRTUAL_PROCESSORS,{ 100, VM::virtual_processors } },
-            { VM::WINE,{ 150, VM::wine } },
-            { VM::DBVM,{ 150, VM::dbvm } },
-            { VM::UD,{ 100, VM::ud } },
-            { VM::DRIVERS,{ 50, VM::drivers } },
-            { VM::HANDLES,{ 100, VM::device_handles } },
-            { VM::KERNEL_OBJECTS,{ 100, VM::kernel_objects } },
-            { VM::EMULATION,{ 100, VM::emulation } },
-            { VM::DLL,{ 50, VM::dll } },
-            { VM::DISPLAY,{ 25, VM::display } },
-            { VM::VIRTUAL_REGISTRY,{ 100, VM::virtual_registry } },
-            { VM::MUTEX,{ 100, VM::mutex } },
-            { VM::VPC_INVALID,{ 75, VM::vpc_invalid } },
-            { VM::VMWARE_STR,{ 35, VM::vmware_str } },
-            { VM::GAMARUE,{ 30, VM::gamarue } },
-            { VM::CUCKOO,{ 30, VM::cuckoo } },
+            { VM::TRAP, { 150, VM::trap } },
+            { VM::KVM_INTERCEPTION, { 150, VM::kvm_interception } },
+            { VM::SVM_EXCEPTIONS, { 95, VM::svm_exceptions } },
+            { VM::MEASURED_BOOT, { 150, VM::measured_boot } },
+            { VM::INTERRUPT_SHADOW, { 150, VM::interrupt_shadow } },
+            { VM::ICEBP, { 100, VM::icebp } },
+            { VM::EIP_OVERFLOW, { 150, VM::eip_overflow } },
+            { VM::SINGLE_STEP, { 100, VM::single_step } },
+            { VM::TPM, { 45, VM::tpm } },
+            { VM::VCPU_SCHEDULING, { 100, VM::vcpu_scheduling } },
+            { VM::NVRAM, { 100, VM::nvram } },
+            { VM::CPU_HEURISTIC, { 90, VM::cpu_heuristic } },
+            { VM::ACPI_SIGNATURE, { 100, VM::acpi_signature } },
+            { VM::POWER_CAPABILITIES, { 25, VM::power_capabilities } },
+            { VM::GPU_CAPABILITIES, { 20, VM::gpu_capabilities } },
+            { VM::MSR, { 100, VM::msr } },
+            { VM::VIRTUAL_PROCESSORS, { 100, VM::virtual_processors } },
+            { VM::WINE, { 150, VM::wine } },
+            { VM::DBVM, { 150, VM::dbvm } },
+            { VM::UD, { 100, VM::ud } },
+            { VM::DRIVERS, { 50, VM::drivers } },
+            { VM::HANDLES, { 100, VM::device_handles } },
+            { VM::KERNEL_OBJECTS, { 100, VM::kernel_objects } },
+            { VM::EMULATION, { 100, VM::emulation } },
+            { VM::DLL, { 50, VM::dll } },
+            { VM::DISPLAY, { 25, VM::display } },
+            { VM::VIRTUAL_REGISTRY, { 100, VM::virtual_registry } },
+            { VM::MUTEX, { 100, VM::mutex } },
+            { VM::VPC_INVALID, { 75, VM::vpc_invalid } },
+            { VM::VMWARE_STR, { 35, VM::vmware_str } },
+            { VM::GAMARUE, { 30, VM::gamarue } },
+            { VM::CUCKOO, { 30, VM::cuckoo } },
         #endif
 
         #if (VMAWARE_LINUX || VMAWARE_WINDOWS)
-            { VM::FIRMWARE,{ 100, VM::firmware } },
-            { VM::DISK,{ 150, VM::disk } },
-            { VM::DEVICES,{ 95, VM::devices } },
-            { VM::SYSTEM_REGISTERS,{ 50, VM::system_registers } },
-            { VM::BOOT_LOGO,{ 90, VM::boot_logo } },
-            { VM::AZURE,{ 30, VM::azure } },
+            { VM::FIRMWARE, { 100, VM::firmware } },
+            { VM::DISK, { 150, VM::disk } },
+            { VM::DEVICES, { 95, VM::devices } },
+            { VM::SYSTEM_REGISTERS, { 50, VM::system_registers } },
+            { VM::BOOT_LOGO, { 90, VM::boot_logo } },
+            { VM::AZURE, { 30, VM::azure } },
         #endif
 
         #if (VMAWARE_LINUX)
-            { VM::SMBIOS_VM_BIT,{ 50, VM::smbios_vm_bit } },
-            { VM::KMSG,{ 5, VM::kmsg } },
-            { VM::CVENDOR,{ 65, VM::chassis_vendor } },
-            { VM::QEMU_FW_CFG,{ 70, VM::qemu_fw_cfg } },
-            { VM::SYSTEMD,{ 35, VM::systemd_virt } },
-            { VM::CTYPE,{ 20, VM::chassis_type } },
-            { VM::DOCKERENV,{ 100, VM::dockerenv } },
-            { VM::DMIDECODE,{ 55, VM::dmidecode } },
-            { VM::DMESG,{ 55, VM::dmesg } },
-            { VM::HWMON,{ 35, VM::hwmon } },
-            { VM::LINUX_USER_HOST,{ 10, VM::linux_user_host } },
-            { VM::QEMU_VIRTUAL_DMI,{ 40, VM::qemu_virtual_dmi } },
-            { VM::QEMU_USB,{ 20, VM::qemu_usb } },
-            { VM::HYPERVISOR_DIR,{ 20, VM::hypervisor_dir } },
-            { VM::UML_CPU,{ 80, VM::uml_cpu } },
-            { VM::VBOX_MODULE,{ 15, VM::vbox_module } },
-            { VM::SYSINFO_PROC,{ 15, VM::sysinfo_proc } },
-            { VM::DMI_SCAN,{ 50, VM::dmi_scan } },
-            { VM::PODMAN_FILE,{ 5, VM::podman_file } },
-            { VM::WSL_PROC,{ 30, VM::wsl_proc_subdir } },
-            { VM::MAC,{ 20, VM::mac_address_check } },
-            { VM::CONTAINER_PID,{ 75, VM::container_proc_id } },
-            { VM::BLUESTACKS_FOLDERS,{ 5, VM::bluestacks } },
-            { VM::AMD_SEV_MSR,{ 50, VM::amd_sev_msr } },
-            { VM::TEMPERATURE,{ 20, VM::temperature } },
-            { VM::CGROUP,{ 70, VM::cgroup } },
-            { VM::PROCESSES,{ 40, VM::processes } },
+            { VM::SMBIOS_VM_BIT, { 50, VM::smbios_vm_bit } },
+            { VM::KMSG, { 5, VM::kmsg } },
+            { VM::CVENDOR, { 65, VM::chassis_vendor } },
+            { VM::QEMU_FW_CFG, { 70, VM::qemu_fw_cfg } },
+            { VM::SYSTEMD, { 35, VM::systemd_virt } },
+            { VM::CTYPE, { 20, VM::chassis_type } },
+            { VM::DOCKERENV, { 100, VM::dockerenv } },
+            { VM::DMIDECODE, { 55, VM::dmidecode } },
+            { VM::DMESG, { 55, VM::dmesg } },
+            { VM::HWMON, { 35, VM::hwmon } },
+            { VM::LINUX_USER_HOST, { 10, VM::linux_user_host } },
+            { VM::QEMU_VIRTUAL_DMI, { 40, VM::qemu_virtual_dmi } },
+            { VM::QEMU_USB, { 20, VM::qemu_usb } },
+            { VM::HYPERVISOR_DIR, { 20, VM::hypervisor_dir } },
+            { VM::UML_CPU, { 80, VM::uml_cpu } },
+            { VM::VBOX_MODULE, { 15, VM::vbox_module } },
+            { VM::SYSINFO_PROC, { 15, VM::sysinfo_proc } },
+            { VM::DMI_SCAN, { 50, VM::dmi_scan } },
+            { VM::PODMAN_FILE, { 5, VM::podman_file } },
+            { VM::WSL_PROC, { 30, VM::wsl_proc_subdir } },
+            { VM::MAC, { 20, VM::mac_address_check } },
+            { VM::CONTAINER_PID, { 75, VM::container_proc_id } },
+            { VM::BLUESTACKS_FOLDERS, { 5, VM::bluestacks } },
+            { VM::AMD_SEV_MSR, { 50, VM::amd_sev_msr } },
+            { VM::TEMPERATURE, { 20, VM::temperature } },
+            { VM::CGROUP, { 70, VM::cgroup } },
+            { VM::PROCESSES, { 40, VM::processes } },
+            { VM::MMIO, { 150, VM::mmio } },
         #endif    
 
         #if (VMAWARE_LINUX || VMAWARE_APPLE)
-            { VM::THREAD_COUNT,{ 35, VM::thread_count } },
+            { VM::THREAD_COUNT, { 35, VM::thread_count } },
         #endif
 
         #if (VMAWARE_APPLE)
-            { VM::MAC_MEMSIZE,{ 15, VM::hw_memsize } },
-            { VM::MAC_IOKIT,{ 100, VM::io_kit } },
-            { VM::MAC_SIP,{ 100, VM::mac_sip } },
-            { VM::IOREG_GREP,{ 100, VM::ioreg_grep } },
-            { VM::HWMODEL,{ 100, VM::hwmodel } },
-            { VM::MAC_SYS,{ 100, VM::mac_sys } },
+            { VM::MAC_MEMSIZE, { 15, VM::hw_memsize } },
+            { VM::MAC_IOKIT, { 100, VM::io_kit } },
+            { VM::MAC_SIP, { 100, VM::mac_sip } },
+            { VM::IOREG_GREP, { 100, VM::ioreg_grep } },
+            { VM::HWMODEL, { 100, VM::hwmodel } },
+            { VM::MAC_SYS, { 100, VM::mac_sys } },
         #endif
 
-            { VM::TIMER,{ 45, VM::timer } },
-            { VM::VMID,{ 100, VM::vmid } },
-            { VM::CPU_BRAND,{ 95, VM::cpu_brand } },
-            { VM::CPUID_SIGNATURE,{ 95, VM::cpuid_signature } },
-            { VM::HYPERVISOR_STR,{ 150, VM::hypervisor_str } },
-            { VM::HYPERVISOR_BIT,{ 150, VM::hypervisor_bit } },
-            { VM::BOCHS_CPU,{ 100, VM::bochs_cpu } },
-            { VM::KGT_SIGNATURE,{ 80, VM::intel_kgt_signature } }
+            { VM::TIMER, { 45, VM::timer } },
+            { VM::VMID, { 100, VM::vmid } },
+            { VM::CPU_BRAND, { 95, VM::cpu_brand } },
+            { VM::CPUID_SIGNATURE, { 95, VM::cpuid_signature } },
+            { VM::HYPERVISOR_STR, { 150, VM::hypervisor_str } },
+            { VM::HYPERVISOR_BIT, { 150, VM::hypervisor_bit } },
+            { VM::BOCHS_CPU, { 100, VM::bochs_cpu } },
+            { VM::KGT_SIGNATURE, { 80, VM::intel_kgt_signature } }
         };
 
         for (const auto& entry : entries) {
