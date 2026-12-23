@@ -610,24 +610,22 @@
                 0x48, 0xCF                                                              /* iretq */
             };
             static const unsigned char dbvm_intel_stub[] VMAWARE_SECTION = {
-                0x52,                                       /* push rdx */
-                0x48, 0x89, 0xC8,                           /* mov rax, rcx */
+                0x49, 0x89, 0xD2,                                           /* mov r10, rdx */
+                0x48, 0x89, 0xC8,                                           /* mov rax, rcx */
                 0x48, 0xBA, 0x10, 0x32, 0x54, 0x76, 0x00, 0x00, 0x00, 0x00, /* mov rdx, 0x76543210 */
                 0x48, 0xB9, 0x90, 0x90, 0x90, 0x90, 0x00, 0x00, 0x00, 0x00, /* mov rcx, 0x90909090 */
-                0x0F, 0x01, 0xC1,                           /* vmcall */
-                0x41, 0x5A,                                 /* pop r8 */
-                0x49, 0x89, 0x00,                           /* mov [r8], rax */
-                0xC3                                        /* ret */
+                0x0F, 0x01, 0xC1,                                           /* vmcall */
+                0x49, 0x89, 0x02,                                           /* mov [r10], rax */
+                0xC3                                                        /* ret */
             };
             static const unsigned char dbvm_amd_stub[] VMAWARE_SECTION = {
-                0x52,                                       /* push rdx */
-                0x48, 0x89, 0xC8,                           /* mov rax, rcx */
+                0x49, 0x89, 0xD2,                                           /* mov r10, rdx */
+                0x48, 0x89, 0xC8,                                           /* mov rax, rcx */
                 0x48, 0xBA, 0x10, 0x32, 0x54, 0x76, 0x00, 0x00, 0x00, 0x00, /* mov rdx, 0x76543210 */
                 0x48, 0xB9, 0x90, 0x90, 0x90, 0x90, 0x00, 0x00, 0x00, 0x00, /* mov rcx, 0x90909090 */
-                0x0F, 0x01, 0xD9,                           /* vmmcall */
-                0x41, 0x5A,                                 /* pop r8 */
-                0x49, 0x89, 0x00,                           /* mov [r8], rax */
-                0xC3                                        /* ret */
+                0x0F, 0x01, 0xD9,                                           /* vmmcall */
+                0x49, 0x89, 0x02,                                           /* mov [r10], rax */
+                0xC3                                                        /* ret */
             };
             static const unsigned char icebp_stub[] VMAWARE_SECTION = {
                             0xF1,                                           /* icebp */
@@ -2945,34 +2943,28 @@ public:
             return string::contains(base_str, keyword);
         };
 
+        /* Not with hardware intrinsics on purpose, to support CPUs like Intel Core 2 Duo T6400 without a complex cpuid-then-popc matrix */
         [[nodiscard]] static i32 popcount(u64 v) noexcept {
-        #if (VMAWARE_GCC) || (VMAWARE_CLANG)
-            return __builtin_popcountll(v);
-        #elif (VMAWARE_MSVC)
-            #if (VMAWARE_X86_32)
-                return static_cast<int>(
-                    __popcnt(static_cast<unsigned int>(v)) +
-                    __popcnt(static_cast<unsigned int>(v >> 32))
-                );
-            #elif (VMAWARE_X86_64)
-                return static_cast<int>(__popcnt64(static_cast<unsigned long long>(v)));
-            #else
-                i32 c = 0;
-                while (v) {
-                    v &= v - 1;
-                    ++c;
-                }
-                return c;
-            #endif
+        #if (VMAWARE_X86_32)
+            u32 lo = static_cast<u32>(v);
+            u32 hi = static_cast<u32>(v >> 32);
+
+            lo -= (lo >> 1) & 0x55555555U;
+            lo = (lo & 0x33333333U) + ((lo >> 2) & 0x33333333U);
+            lo = (lo + (lo >> 4)) & 0x0F0F0F0FU;
+
+            hi -= (hi >> 1) & 0x55555555U;
+            hi = (hi & 0x33333333U) + ((hi >> 2) & 0x33333333U);
+            hi = (hi + (hi >> 4)) & 0x0F0F0F0FU;
+
+            return static_cast<i32>(((lo * 0x01010101U) >> 24) + ((hi * 0x01010101U) >> 24));
         #else
-            i32 c = 0;
-            while (v) {
-                v &= v - 1;
-                ++c;
-            }
-            return c;
+            v -= (v >> 1) & 0x5555555555555555ULL;
+            v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
+            v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+            return static_cast<i32>((v * 0x0101010101010101ULL) >> 56);
         #endif
-        };
+        }
 
         static std::string narrow_wide(const wchar_t* wstr) {
             if (VMAWARE_UNLIKELY(!wstr)) {
@@ -4039,6 +4031,24 @@ public:
                 *out_model = s_model;
             }
             return got_any;
+        }
+
+        /* Added Windows 10 20H1, functions depending on this running on older SDKs are intentionally running anyways */
+        [[nodiscard]] static bool is_user_shadow_stack_enabled() noexcept {
+        #if defined(ProcessUserShadowStackPolicy)
+            PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY policy{};
+            if (GetProcessMitigationPolicy(
+                GetCurrentProcess(),
+                ProcessUserShadowStackPolicy,
+                &policy,
+                sizeof(policy))) {
+                /* Compatibility mode is still fatal for /CETCOMPAT host modules,
+                   so do not filter on EnableUserShadowStackStrictMode */
+                return policy.EnableUserShadowStack != 0 &&
+                    policy.AuditUserShadowStack == 0;
+            }
+        #endif
+            return false;
         }
     #endif
 
@@ -12751,19 +12761,22 @@ public:
          */
         return false;
     #else   
-        #pragma pack(push, 1)
-            struct iretq_frame {
-                u64 ip;
-                u64 cs;
-            };
-        #pragma pack(pop)
-
         if (util::is_x86_process_on_arm()) {
             return false;
         }
         if (util::is_32bit_execution_disabled()) { /* People may uninstall the WOW64 subsystem */
             return false;
         }
+        if (util::is_user_shadow_stack_enabled()) {
+            return false;
+        }
+
+    #pragma pack(push, 1)
+        struct iretq_frame {
+            u64 ip;
+            u64 cs;
+        };
+    #pragma pack(pop)
 
         static_assert(sizeof(iretq_frame) == 16, "VMAware: iretq_frame size must be exactly 16 bytes for proper hardware exception processing.");
         static_assert(std::is_standard_layout<iretq_frame>::value, "VMAware: iretq_frame must follow standard layout rules.");
